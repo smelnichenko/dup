@@ -45,7 +45,10 @@ def test_non_utf8_path_is_shown_escaped(tmp_path, pipeline, capsys):
     base = tmp_path / "pool"
     raw = os.path.join(os.fsencode(base), b"caf\xe9")
     make_project(base / "plain")
-    shutil.copytree(base / "plain", os.fsdecode(raw))
+    try:
+        shutil.copytree(base / "plain", os.fsdecode(raw))
+    except OSError:
+        pytest.skip("this system takes no name that isn't UTF-8")
     pipeline.all(str(base))
     rep = pipeline.report(capsys)
     assert any("caf\\xe9" in p for p in rep["groups"][0]["paths"])

@@ -238,7 +238,7 @@ def test_hashing_works_without_posix_fadvise(tmp_path, monkeypatch):
     st = path.stat()
     item = (1, st.st_ino, st.st_size, st.st_mtime_ns, os.fsencode(path))
     with_hint = workers.hash_batch("direct", [item])
-    monkeypatch.delattr(os, "posix_fadvise")
+    monkeypatch.delattr(os, "posix_fadvise", raising=False)
     assert workers.hash_batch("direct", [item]) == with_hint and with_hint[0][6] is None
 
 

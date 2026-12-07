@@ -44,8 +44,11 @@ def test_non_utf8_names_are_kept_as_bytes(tmp_path):
     tree = tmp_path / "tree"
     tree.mkdir()
     raw = os.path.join(os.fsencode(tree), b"caf\xe9.txt")
-    with open(raw, "wb") as f:
-        f.write(b"data")
+    try:
+        with open(raw, "wb") as f:
+            f.write(b"data")
+    except OSError:
+        pytest.skip("this system takes no name that isn't UTF-8")
     conn = do_scan(tmp_path, tree)
     names = [n for (n,) in conn.execute("SELECT name FROM entries WHERE kind = 'f'").fetchall()]
     assert names == [b"caf\xe9.txt"]

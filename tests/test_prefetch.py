@@ -2,6 +2,8 @@
 
 import os
 
+import pytest
+
 from conftest import blob, write
 from dup import workers
 
@@ -26,6 +28,7 @@ def test_prefetch_ranges():
     assert workers.prefetch_ranges("full", huge) == [(0, workers.PREFETCH_PER_FILE)]
 
 
+@pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason="no posix_fadvise on this system")
 def test_lookahead_hints_and_same_hashes(tmp_path, monkeypatch):
     paths = []
     for i in range(40):
