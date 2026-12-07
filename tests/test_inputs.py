@@ -234,11 +234,8 @@ def test_cli_with_several_inputs(tmp_path, pipeline, capsys):
     assert pipeline.run("report", "--min-size", "0") == 0
     out = capsys.readouterr().out
     assert "for 2 inputs:" in out
-    conn = pipeline.conn()
-    listed = report.areas(conn, report.build(conn, min_size=0))
-    conn.close()
-    assert [a.label for a in listed] == ["a/photos", "b/pics"]  # led by each input's name;
-    # both are copies as a whole, so no sub-folder is listed under them
+    row = next(line for line in out.splitlines() if "b/pics" in line)
+    assert [cell.strip() for cell in row.split("│")[1:4:2]] == ["a/photos", "b/pics"]
     assert pipeline.run("forget", str(b)) == 0
     assert pipeline.run("report") == 2  # dirsig must run again after the inputs change
 

@@ -1414,22 +1414,3 @@ def set_relations(conn, pairs: Sequence[tuple[bytes, bytes]]) -> list[tuple[int,
     append(conn, "set_pairs", ("k", "a", "b"), [ks, left, right])
     alone = dict(conn.execute(SET_ALONE).fetchall())
     return [(alone[2 * n], alone[2 * n + 1]) for n in range(len(pairs))]
-
-
-# ---- the HTML report ---------------------------------------------------------------------
-
-
-def input_roots(conn) -> list[bytes]:
-    rows = conn.execute(
-        "SELECT path FROM entries WHERE parent IS NULL AND kind = 'd' ORDER BY path"
-    ).fetchall()
-    return [p for (p,) in rows]
-
-
-def dirs_up_to_depth(conn, max_depth: int) -> list[tuple[bytes, int, int, int]]:
-    """(path, depth, files, alloc) of every directory down to max_depth below its input."""
-    return conn.execute(
-        "SELECT e.path, e.depth, d.files, d.alloc FROM entries e JOIN dirs d ON d.id = e.id"
-        " WHERE e.kind = 'd' AND e.depth <= ?",
-        [max_depth],
-    ).fetchall()

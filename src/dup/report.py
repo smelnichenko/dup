@@ -23,10 +23,14 @@ import csv
 import html
 import json
 import os
+import shutil
 import sys
+import textwrap
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from importlib import resources
+
+from tabulate import tabulate
 
 from dup import sets, store
 from dup.sets import Collection
@@ -42,6 +46,18 @@ class Group:
     alloc: int  # allocated size per copy (hardlinks counted per link)
     freed: int
     covered: list[bytes] = field(default_factory=list)  # copies inside other groups' extras
+
+
+@dataclass
+class Row:
+    """One folder that can be deleted: all of it is also in `also_in`."""
+
+    path: bytes
+    also_in: bytes
+    alloc: int
+    files: int
+    other_files: int
+    lacks: int
 
 
 @dataclass
@@ -68,9 +84,12 @@ class Report:
     total_groups: int  # before --limit
     hardlinked_groups: int
     collections: list[Collection] = field(default_factory=list)
-    total_collections: int = 0
+    rows: list[Row] = field(default_factory=list)
+    total_rows: int = 0  # before --limit
     total_freed: int = 0
     small_collections: int = 0
+    small_rows: int = 0
+    small_bytes: int = 0
     unhashed: int = 0
 
 
@@ -128,21 +147,29 @@ def build(conn, *, min_size: int, limit: int | None = None, progress: float = 0.
         groups.append(Group(paths, files, size, alloc, freed[g], sorted(covered[sig])))
 
     groups.sort(key=lambda g: (-g.freed, g.paths[0]))
-    found, small = sets.build(conn, dict(members), threshold, progress)
-    total = len(groups)
-    if limit is not None:
-        groups = groups[:limit]
+    found, unfreeing, small, small_bytes = sets.build(conn, dict(members), threshold, progress)
+    rows = sorted(
+        (
+            Row(m.path, c.path, m.alloc, m.files, c.files, m.lacks)
+            for c in found
+            for m in c.equals + c.subsets
+        ),
+        key=lambda r: (-r.alloc, r.path),
+    )
     return Report(
         inputs=inputs,
         with_names=get_meta(conn, "dirsig_names") == "1",
         min_size=min_size,
-        groups=groups,
-        total_groups=total,
+        groups=groups[:limit] if limit is not None else groups,
+        total_groups=len(groups),
         hardlinked_groups=hardlinked,
-        collections=found[:limit] if limit is not None else found,
-        total_collections=len(found),
+        collections=found,
+        rows=rows[:limit] if limit is not None else rows,
+        total_rows=len(rows),
         total_freed=sum(c.freed for c in found),
-        small_collections=small,
+        small_collections=unfreeing,
+        small_rows=small,
+        small_bytes=small_bytes,
         unhashed=store.remaining(conn, all_files=True),
     )
 
@@ -151,29 +178,49 @@ def _count(n: int, word: str) -> str:
     return f"{n:,} {word}{'' if n == 1 else 's'}"
 
 
-def _sentence(c: Collection) -> str:
-    said = [
-        f"equal to {_count(len(c.equals), 'folder')}" if c.equals else "",
-        f"a superset of {_count(len(c.subsets), 'folder')}" if c.subsets else "",
-    ]
-    many = len(c.equals) + len(c.subsets) > 1
-    return (
-        f"is {' and '.join(x for x in said if x)}."
-        f" Deleting {'them' if many else 'it'} frees {fmt_bytes(c.freed)}."
-    )
-
-
-LEGEND = (
-    "Each numbered folder holds every file of the folders listed under it, counting every"
-    " copy. An equal folder holds exactly the same files; a subset holds fewer, and 'lacks'"
-    " says how many. Names and layout are ignored; empty files, symlinks and special files"
-    " aren't counted. 'Frees' is the space released by deleting the listed folders and keeping"
-    " the numbered one."
-)
 UNHASHED = (
-    "{n:,} files that share their size with another aren't hashed, so a subset can be missed:"
-    " `dup hash --all` reads them."
+    "{n:,} files that share their size with another aren't hashed, so a contained folder can"
+    " be missed: `dup hash --all` reads them."
 )
+TABLES = ("Identical to", "Contained in")
+
+
+def _tables(report: Report) -> list[tuple[str, list[Row]]]:
+    split = ([r for r in report.rows if not r.lacks], [r for r in report.rows if r.lacks])
+    return [(title, rows) for title, rows in zip(TABLES, split, strict=True) if rows]
+
+
+def _labels(report: Report):
+    roots = [i.path for i in report.inputs]
+    names = short_names(roots)
+    return lambda path: _label(path, roots, names)
+
+
+def _summary(report: Report) -> str:
+    shown = (
+        f"top {len(report.rows):,} of {report.total_rows:,}"
+        if len(report.rows) < report.total_rows
+        else f"{len(report.rows):,}"
+    )
+    return f"{shown} folders; deleting all of them frees {fmt_bytes(report.total_freed)}."
+
+
+def _unlisted(report: Report) -> list[str]:
+    limit = fmt_bytes(max(report.min_size, 1))
+    lines = []
+    if report.small_rows:
+        lines.append(
+            f"{_count(report.small_rows, 'more folder')} could go but"
+            f" {'is' if report.small_rows == 1 else 'are'} under {limit} each"
+            f" ({fmt_bytes(report.small_bytes)} in all) and"
+            f" {'is' if report.small_rows == 1 else 'are'}n't listed."
+        )
+    if report.small_collections:
+        lines.append(
+            f"{_count(report.small_collections, 'more group')} of hardlinked copies would free"
+            f" less than {limit} and {'is' if report.small_collections == 1 else 'are'}n't listed."
+        )
+    return lines
 
 
 def write_text(report: Report, out=None) -> None:
@@ -186,45 +233,27 @@ def write_text(report: Report, out=None) -> None:
         width = max(len(show_path(i.path)) for i in report.inputs)
         for inp in report.inputs:
             print(f"  {show_path(inp.path):<{width}}  ({inp.describe()})", file=out)
-    print(LEGEND, file=out)
+    width = shutil.get_terminal_size(fallback=(200, 24)).columns
     if report.unhashed:
-        print(UNHASHED.format(n=report.unhashed), file=out)
-    if not report.collections:
-        print(f"\nNo folders whose removal frees at least {fmt_bytes(report.min_size)}.", file=out)
-    for rank, c in enumerate(report.collections, 1):
-        print(
-            f"\n{rank}. {show_path(c.path)} ({fmt_bytes(c.alloc)}, {_count(c.files, 'file')})"
-            f"\n   {_sentence(c)}",
-            file=out,
-        )
-        for title, listed in (("Equal", c.equals), ("Subsets", c.subsets)):
-            if listed:
-                print(f"   {title}:", file=out)
-            for m in listed:
-                lacks = f"  lacks {m.lacks:,}" if m.lacks else ""
-                print(
-                    f"     {fmt_bytes(m.alloc):>10}  {m.files:>11,} files{lacks}"
-                    f"  {show_path(m.path)}",
-                    file=out,
-                )
-    if report.collections:
-        shown = (
-            f"top {len(report.collections):,} of {report.total_collections:,}"
-            if len(report.collections) < report.total_collections
-            else f"{len(report.collections):,}"
-        )
-        print(
-            f"\n{shown} folders to keep; deleting what they cover frees"
-            f" {fmt_bytes(report.total_freed)} in total.",
-            file=out,
-        )
-    if report.small_collections:
-        print(
-            f"{report.small_collections:,} more would free less than"
-            f" {fmt_bytes(max(report.min_size, 1))} each (hardlinked copies free nothing) and"
-            " aren't listed.",
-            file=out,
-        )
+        print(textwrap.fill(UNHASHED.format(n=report.unhashed), width), file=out)
+    print(file=out)
+    if not report.rows:
+        print(f"No folders whose removal frees at least {fmt_bytes(report.min_size)}.", file=out)
+    else:
+        label = _labels(report)
+        path = max(30, (width - 22) // 2)
+        for title, rows in _tables(report):
+            grid = tabulate(
+                [(label(r.path), fmt_bytes(r.alloc), label(r.also_in)) for r in rows],
+                headers=("Delete", "Size", title),
+                tablefmt="simple_grid",
+                colalign=("left", "right", "left"),
+                maxcolwidths=[path, None, path],
+            )
+            print(f"{grid}\n", file=out)
+        print(_summary(report), file=out)
+    for line in _unlisted(report):
+        print(line, file=out)
 
 
 def write_json(report: Report, out=None) -> None:
@@ -237,11 +266,13 @@ def write_json(report: Report, out=None) -> None:
         g["copies"] = len(g["paths"])
         g["paths"] = [show_path(p) for p in g["paths"]]
         g["covered"] = [show_path(p) for p in g["covered"]]
-    for rank, c in enumerate(data["collections"], 1):
-        c["rank"] = rank
+    for c in data["collections"]:
         c["path"] = show_path(c["path"])
         for m in c["equals"] + c["subsets"]:
             m["path"] = show_path(m["path"])
+    for r in data["rows"]:
+        r["path"], r["also_in"] = show_path(r["path"]), show_path(r["also_in"])
+        r["identical"] = not r["lacks"]
     json.dump(data, out, indent=2)
     out.write("\n")
 
@@ -249,23 +280,14 @@ def write_json(report: Report, out=None) -> None:
 def write_csv(report: Report, out=None) -> None:
     out = out or sys.stdout
     w = csv.writer(out)
-    w.writerow(["rank", "relation", "files", "alloc", "lacks", "freed", "path"])
-    for rank, c in enumerate(report.collections, 1):
-        w.writerow([rank, "keep", c.files, c.alloc, 0, c.freed, show_path(c.path)])
-        for relation, listed in (("equal", c.equals), ("subset", c.subsets)):
-            for m in listed:
-                w.writerow([rank, relation, m.files, m.alloc, m.lacks, "", show_path(m.path)])
+    w.writerow(["alloc", "delete", "also_in", "relation", "files", "other_files"])
+    for r in report.rows:
+        relation = "contained" if r.lacks else "identical"
+        row = [r.alloc, show_path(r.path), show_path(r.also_in), relation, r.files, r.other_files]
+        w.writerow(row)
 
 
 # ---- the HTML page ----------------------------------------------------------------------
-
-
-@dataclass
-class Area:
-    label: str
-    depth: int
-    alloc: int
-    copied: int
 
 
 def short_names(roots: list[bytes]) -> dict[bytes, bytes]:
@@ -294,82 +316,7 @@ def _label(path: bytes, roots: list[bytes], names: dict[bytes, bytes]) -> str:
     return show_path(path)
 
 
-def _copied(area: bytes, alloc: int, members: list[tuple[bytes, int, bool]]) -> int:
-    """How much of an area is in a listed folder. `members` are (folder, counted size, whether
-    that is all of it), shortest path first, so a folder inside another is counted once."""
-    counted: set[bytes] = set()
-    total = 0
-    for path, size, whole in members:
-        if path == area:
-            return min(size, alloc)
-        if whole and _inside_any(area, {path}):
-            return alloc
-        if _inside_any(path, {area}) and not _inside_any(path, counted):
-            counted.add(path)
-            total += size
-    return min(total, alloc)
-
-
-def _members(report: Report) -> list[tuple[bytes, int, bool]]:
-    found = []
-    for c in report.collections:
-        listed = c.equals + c.subsets
-        found += [(m.path, m.alloc, True) for m in listed]
-        if c.equals:
-            found.append((c.path, c.alloc, True))
-        else:
-            found.append((c.path, min(c.alloc, max(m.alloc for m in listed)), False))
-    return sorted(found, key=lambda m: (len(m[0]), m[0]))
-
-
-def areas(conn, report: Report) -> list[Area]:
-    """Where the listed folders are: every top folder, each followed by its sub-folders that
-    hold some, biggest first (none under a top folder that is listed as a whole)."""
-    roots = store.input_roots(conn)
-    names = short_names(roots)
-    members = _members(report)
-    whole = {p for p, _, all_of_it in members if all_of_it}
-    rows: dict[bytes, tuple[int, int, int]] = {}
-    for path, depth, _, alloc in store.dirs_up_to_depth(conn, 2):
-        if depth:
-            rows[path] = (depth, alloc, _copied(path, alloc, members))
-    tops = sorted(
-        (p for p, (depth, _, _) in rows.items() if depth == 1),
-        key=lambda p: (-rows[p][2], -rows[p][1], p),
-    )
-    listed: list[Area] = []
-    for top in tops:
-        listed.append(Area(_label(top, roots, names), 1, rows[top][1], rows[top][2]))
-        if top in whole or _inside_any(top, whole):
-            continue
-        inside = [
-            p for p, (depth, _, copied) in rows.items()
-            if depth == 2 and copied and os.path.dirname(p) == top
-        ]  # fmt: skip
-        for p in sorted(inside, key=lambda p: (-rows[p][2], p)):
-            listed.append(Area(_label(p, roots, names), 2, rows[p][1], rows[p][2]))
-    return listed
-
-
-def _table(title: str, listed, lacks: bool) -> str:
-    esc = html.escape
-    head = '<th>Folder</th><th class="num">Size</th><th class="num">Files</th>'
-    if lacks:
-        head += '<th class="num">Lacks</th>'
-    rows = "".join(
-        f'<tr><td class="path">{esc(show_path(m.path))}</td>'
-        f'<td class="num">{esc(fmt_bytes(m.alloc))}</td><td class="num">{m.files:,}</td>'
-        + (f'<td class="num">{m.lacks:,}</td>' if lacks else "")
-        + "</tr>"
-        for m in listed
-    )
-    return (
-        f'<div class="scroll"><table><caption>{title}</caption><thead><tr>{head}</tr></thead>'
-        f"<tbody>{rows}</tbody></table></div>"
-    )
-
-
-def render_html(report: Report, listed: list[Area]) -> str:
+def render_html(report: Report) -> str:
     esc = html.escape
     first = report.inputs[0]
     where = (
@@ -377,62 +324,33 @@ def render_html(report: Report, listed: list[Area]) -> str:
         if len(report.inputs) == 1
         else " · ".join(esc(show_path(i.path)) for i in report.inputs)
     )
-    shown = (
-        f"the top {len(report.collections):,} of {report.total_collections:,}"
-        if len(report.collections) < report.total_collections
-        else f"{len(report.collections):,}"
-    )
     body = [
         "<h1>Duplicate folders</h1>",
         f'<p class="meta">{where}</p>',
         f'<p class="big">{esc(fmt_bytes(report.total_freed))} could be freed</p>',
-        f'<p class="note">by deleting the folders that {shown} kept folders cover, each'
-        f" freeing at least {esc(fmt_bytes(report.min_size))}.</p>",
+        f'<p class="note">{esc(_summary(report))}</p>',
     ]
-    if report.small_collections:
-        body.append(
-            f'<p class="note">{report.small_collections:,} more would free less (hardlinked'
-            " copies free nothing) and aren't listed.</p>"
-        )
+    body += [f'<p class="note">{esc(line)}</p>' for line in _unlisted(report)]
     if report.unhashed:
         body.append(f'<p class="note">{esc(UNHASHED.format(n=report.unhashed))}</p>')
-    if listed:
+    body.append("<section><h2>What can be deleted</h2>")
+    label = _labels(report)
+    for title, rows in _tables(report):
         body.append(
-            "<section><h2>Where they are</h2>"
-            '<p class="note">Each top folder, and under it the folders that hold some of the'
-            ' folders listed below. "Has a copy" counts all of a folder that is equal to'
-            " another or a subset of one, and of a superset as much as its largest subset.</p>"
-            '<div class="scroll"><table><thead><tr><th>Folder</th><th class="num">Size</th>'
-            '<th class="num">Has a copy</th><th>Share of the folder</th></tr></thead><tbody>'
+            '<div class="scroll"><table class="pairs"><thead><tr><th>Delete</th>'
+            f'<th class="num">Size</th><th>{esc(title)}</th></tr></thead><tbody>'
         )
-        for a in listed:
-            share = 100 * a.copied / a.alloc if a.alloc else 0.0
+        for r in rows:
             body.append(
-                f'<tr class="{"top" if a.depth == 1 else "sub"}"><td>{esc(a.label)}</td>'
-                f'<td class="num">{esc(fmt_bytes(a.alloc))}</td>'
-                f'<td class="num">{esc(fmt_bytes(a.copied)) if a.copied else "–"}</td>'
-                f'<td class="share"><span class="bar"><i style="width:{share:.1f}%"></i></span>'
-                f"{share:.0f}%</td></tr>"
+                f'<tr><td class="path">{esc(label(r.path))}</td>'
+                f'<td class="num">{esc(fmt_bytes(r.alloc))}</td>'
+                f'<td class="path">{esc(label(r.also_in))}</td></tr>'
             )
-        body.append("</tbody></table></div></section>")
-    body.append(
-        f'<section><h2>Folders to keep, and what they cover</h2><p class="note">{esc(LEGEND)}</p>'
-    )
-    if not report.collections:
+        body.append("</tbody></table></div>")
+    if not report.rows:
         body.append(
             f"<p>No folders whose removal frees at least {esc(fmt_bytes(report.min_size))}.</p>"
         )
-    for rank, c in enumerate(report.collections, 1):
-        body.append(
-            f'<div class="set"><h3><span class="rank">{rank}</span>{esc(show_path(c.path))}</h3>'
-            f"<p>{esc(fmt_bytes(c.alloc))} · {esc(_count(c.files, 'file'))} ·"
-            f" {esc(_sentence(c))}</p>"
-        )
-        if c.equals:
-            body.append(_table("Equal", c.equals, False))
-        if c.subsets:
-            body.append(_table("Subsets", c.subsets, True))
-        body.append("</div>")
     body.append("</section>")
     template = resources.files("dup").joinpath("report.html").read_text(encoding="utf-8")
     title = f"dup: {fmt_bytes(report.total_freed)} in duplicate folders"

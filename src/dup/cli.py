@@ -194,12 +194,10 @@ def cmd_report(args) -> None:
         if target:
             scan.check_output(conn, target, "report file")
         rep = report.build(conn, min_size=args.min_size, limit=args.limit, progress=args.progress)
-        if args.format == "html":
-            listed = report.areas(conn, rep)
     finally:
         conn.close()
     if args.format == "html":
-        text = report.render_html(rep, listed)
+        text = report.render_html(rep)
     else:
         buffer = io.StringIO(newline="")
         {"text": report.write_text, "json": report.write_json, "csv": report.write_csv}[
@@ -213,7 +211,7 @@ def cmd_report(args) -> None:
         f.write(text)
     store.fix_owner(target, suffixes=("",))
     log(
-        f"wrote {target}: {len(rep.collections):,} folders to keep,"
+        f"wrote {target}: {rep.total_rows:,} folders to delete,"
         f" {fmt_bytes(rep.total_freed)} could be freed"
     )
 
@@ -466,9 +464,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=_size,
         default=parse_size("100M"),
         metavar="SIZE",
-        help="hide groups that free less than this (default 100M; K/M/G/T are binary)",
+        help="list only folders at least this big (default 100M; K/M/G/T are binary)",
     )
-    p.add_argument("--limit", type=int, help="show at most this many groups")
+    p.add_argument("--limit", type=int, help="show at most this many folders")
     p.add_argument(
         "--format",
         choices=["text", "json", "csv", "html"],

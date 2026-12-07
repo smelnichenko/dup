@@ -19,10 +19,13 @@ def test_end_to_end_text_report(tmp_path, pipeline, capsys):
     capsys.readouterr()
     assert pipeline.run("report", "--min-size", "0") == 0
     out = capsys.readouterr().out
-    assert f"1. {base / 'photos'} " in out
-    assert "is equal to 1 folder. Deleting it frees" in out
-    assert str(base / "backup" / "photos-2021") in out
-    assert "Names and layout are ignored" in out
+    row = next(line for line in out.splitlines() if "backup/photos-2021" in line)
+    cells = [cell.strip() for cell in row.split("│")[1:4]]
+    assert cells[0] == "backup/photos-2021" and cells[2] == "photos" and cells[1].endswith("KiB")
+    header = next(line for line in out.splitlines() if "Delete" in line)
+    assert [cell.strip() for cell in header.split("│")[1:4]] == ["Delete", "Size", "Identical to"]
+    assert "Contained in" not in out
+    assert "1 folders; deleting all of them frees" in out
 
 
 def test_csv_report_has_one_row_per_copy(tmp_path, pipeline, capsys):
@@ -33,8 +36,9 @@ def test_csv_report_has_one_row_per_copy(tmp_path, pipeline, capsys):
     capsys.readouterr()
     assert pipeline.run("report", "--format", "csv", "--min-size", "0") == 0
     lines = capsys.readouterr().out.strip().splitlines()
-    assert lines[0] == "rank,relation,files,alloc,lacks,freed,path"
-    assert [line.split(",")[1] for line in lines[1:]] == ["keep", "equal"]
+    assert lines[0] == "alloc,delete,also_in,relation,files,other_files"
+    (row,) = lines[1:]
+    assert row.split(",")[1:4] == [str(base / "b"), str(base / "a"), "identical"]
 
 
 def test_non_utf8_path_is_shown_escaped(tmp_path, pipeline, capsys):

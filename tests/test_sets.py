@@ -53,8 +53,34 @@ def test_a_folder_is_equal_to_one_and_a_superset_of_another(tmp_path, pipeline, 
     capsys.readouterr()
     assert pipeline.run("report", "--min-size", "0") == 0
     out = capsys.readouterr().out
-    assert "is equal to 1 folder and a superset of 1 folder. Deleting them frees" in out
-    assert "Equal:" in out and "Subsets:" in out and "lacks 2" in out
+    headers = [
+        [cell.strip() for cell in line.split("│")[1:4]]
+        for line in out.splitlines()
+        if "Delete" in line
+    ]
+    assert headers == [["Delete", "Size", "Identical to"], ["Delete", "Size", "Contained in"]]
+    assert out.index("same/moved") < out.index("Contained in") < out.index("part")
+    assert [r.path for r in rep.rows] == [c.equals[0].path, c.subsets[0].path]
+    assert all(r.also_in == c.path for r in rep.rows)
+
+
+def test_limit_counts_rows(tmp_path, pipeline, capsys):
+    base = tmp_path / "pool"
+    for n in range(4):
+        write(base / "keep" / f"f{n}", blob(n, 4000 + n))
+        write(base / "one" / f"f{n}", blob(n, 4000 + n))
+    for n in range(3):
+        write(base / "two" / f"f{n}", blob(n, 4000 + n))
+    pipeline.all(str(base), hash_all=True)
+    conn = pipeline.conn()
+    try:
+        rep = report.build(conn, min_size=0, limit=1)
+    finally:
+        conn.close()
+    assert len(rep.rows) == 1 and rep.total_rows == 2
+    capsys.readouterr()
+    assert pipeline.run("report", "--min-size", "0", "--limit", "1") == 0
+    assert "top 1 of 2 folders" in capsys.readouterr().out
 
 
 def test_every_copy_counts(tmp_path, pipeline):
@@ -173,3 +199,22 @@ def test_without_hash_all_the_report_says_a_subset_can_be_missed(tmp_path, pipel
     capsys.readouterr()
     assert pipeline.run("report", "--min-size", "0") == 0
     assert "`dup hash --all` reads them" in capsys.readouterr().out
+
+
+def test_a_folder_under_the_size_limit_is_counted_not_listed(tmp_path, pipeline, capsys):
+    """Twelve copies of a small folder free more than the limit together. Each is still
+    smaller than the limit, so none is a row."""
+    base = tmp_path / "pool"
+    write(base / "big" / "data", blob(1, 600_000))
+    write(base / "big copy" / "data", blob(1, 600_000))
+    for n in range(13):
+        write(base / f"small {n:02}" / "data", blob(2, 60_000))
+    pipeline.all(str(base), hash_all=True)
+    rep = collections(pipeline, min_size=300_000)
+    assert names(base, [r for r in rep.rows]) == ["big copy"]
+    assert rep.small_rows == 12 and rep.small_bytes == sum([61_440] * 12)
+    assert rep.total_freed == rep.rows[0].alloc
+    capsys.readouterr()
+    assert pipeline.run("report", "--min-size", "300K") == 0
+    out = capsys.readouterr().out
+    assert "12 more folders could go but are under 300.0 KiB each" in out and "small" not in out

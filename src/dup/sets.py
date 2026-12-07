@@ -205,9 +205,11 @@ def _ready(pending: set[tuple[bytes, bytes]], choice: _Choice) -> list[tuple[byt
 
 def build(
     conn, exact: dict[bytes, str], threshold: int, progress: float = 15.0
-) -> tuple[list[Collection], int]:
-    """(collections that free at least `threshold`, biggest first; how many free less).
-    `exact` maps each folder that shares its signature with another to that signature."""
+) -> tuple[list[Collection], int, int, int]:
+    """(collections, biggest first; how many more free less than `threshold`; how many
+    folders that could go are smaller than `threshold`, and their allocated size). A folder
+    to delete is listed only if it is at least `threshold` itself. `exact` maps each folder
+    that shares its signature with another to that signature."""
     from dup import similar
 
     by_sig: dict[str, list[bytes]] = defaultdict(list)
@@ -251,6 +253,7 @@ def build(
         store.drop_sets(conn)
 
     found: dict[bytes, Collection] = {}
+    small = small_bytes = 0
     for t, k in listed:
         if signed.find(t) == signed.find(k):
             t_alone, k_alone = 0, 0
@@ -259,6 +262,10 @@ def build(
         else:
             k_alone, t_alone = counted[k, t]
         if t_alone or k not in stats:
+            continue
+        if stats[t][2] < threshold:
+            small += 1
+            small_bytes += stats[t][2]
             continue
         keep = found.setdefault(k, Collection(k, stats[k][1], stats[k][2]))
         member = Member(t, stats[t][1], stats[t][2], k_alone)
@@ -273,4 +280,4 @@ def build(
         c.equals.sort(key=lambda m: (-m.alloc, m.path))
         c.subsets.sort(key=lambda m: (-m.alloc, m.path))
     big = sorted((c for c in result if c.freed >= threshold), key=lambda c: (-c.freed, c.path))
-    return big, len(result) - len(big)
+    return big, len(result) - len(big), small, small_bytes

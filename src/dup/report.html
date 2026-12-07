@@ -6,10 +6,10 @@
 <title>__TITLE__</title>
 <style>
 :root { color-scheme: light dark; --bg: #fafafa; --card: #fff; --ink: #1a1a1a; --soft: #5f6368;
-        --line: #dcdfe3; --bar: #1c64c8; --track: #e6ebf2; }
+        --line: #dcdfe3; }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #15171a; --card: #1d2024; --ink: #e8eaed; --soft: #9aa0a6; --line: #33373d;
-          --bar: #6ea8f5; --track: #2a2f36; }
+          }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink);
@@ -26,19 +26,9 @@ table { border-collapse: collapse; width: 100%; margin-top: 10px; }
 th, td { padding: 7px 10px; text-align: left; vertical-align: top; border-top: 1px solid var(--line); }
 th { color: var(--soft); font-weight: 600; border-top: 0; white-space: nowrap; }
 .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.share { white-space: nowrap; }
-.sub td:first-child { padding-left: 30px; color: var(--soft); }
-.top td:first-child { font-weight: 600; }
-.bar { display: inline-block; width: 120px; height: 9px; border-radius: 5px; background: var(--track);
-       vertical-align: middle; margin-right: 8px; overflow: hidden; }
-.bar i { display: block; height: 100%; background: var(--bar); }
-.set { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 14px; }
-.set h3, .path { font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
-.set h3 { font-size: 14px; font-weight: 600; margin: 0 0 2px; }
-.set p { margin: 0; }
-.rank { display: inline-block; min-width: 26px; color: var(--soft); font-family: system-ui, sans-serif; }
-caption { text-align: left; color: var(--soft); font-weight: 600; padding: 10px 10px 0; }
-.set .num { width: 130px; }
+.path { font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.pairs { table-layout: fixed; margin-bottom: 22px; }
+.pairs .num { width: 110px; }
 </style>
 </head>
 <body>
