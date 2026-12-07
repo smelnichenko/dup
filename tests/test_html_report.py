@@ -24,9 +24,9 @@ def test_the_page_is_static_and_escapes_names(tmp_path, pipeline):
     rep, html = page(pipeline)
     assert "<script" not in html and "onclick" not in html
     assert "a&lt;script&gt;alert(1)&lt;/script&gt;&amp;b" in html
-    assert "could be freed" in html and "What can be deleted" in html
-    assert html.count('<td class="path">') == 2 * len(rep.rows) == 2
-    assert '<th>Delete</th><th class="num">Size</th><th>Contained in</th>' in html
+    assert "could be freed" in html and "<h2>" not in html
+    assert html.count('<td class="path"') == 2 * len(rep.rows) == 2
+    assert '<th>Folders</th><th class="num">Size</th><th>Contained in</th>' in html
     assert "Identical to" not in html
 
 
@@ -43,6 +43,6 @@ def test_the_command_writes_a_file_and_refuses_one_inside_an_input(tmp_path, pip
 
     listing = tmp_path / "groups.csv"  # -o works for the other formats too
     assert pipeline.run("report", "--format", "csv", "-o", str(listing), "--min-size", "0") == 0
-    assert listing.read_text().startswith("alloc,delete,also_in")
+    assert listing.read_text().startswith("alloc,folder,also_in")
     assert pipeline.run("report", "--min-size", "0") == 0  # and without it: the screen
     assert "dup report for" in capsys.readouterr().out

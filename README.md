@@ -4,7 +4,7 @@ dup finds whole folders that exist more than once: repeated backups, machine dum
 
 It answers four questions:
 
-- **Which folders can go?** `dup report` lists every folder whose files all have a copy in another folder, biggest first, in three tables: folders identical to another, folders contained in a bigger one, and folders that a few named files keep from being contained.
+- **Which folders can go?** `dup report` lists every folder whose files all have a copy in another folder, biggest first, in three tables: sets of identical folders, of which one has to stay; folders contained in a bigger one; and folders that a few named files keep from being contained.
 - **Which folders are mostly inside another one?** `dup similar` lists them, for example "95% of backup-2019 is also in backup-2021".
 - **The same as a page:** `dup report --format html` writes the report as one static page.
 - **What is missing from a copy, and what is on both?** `dup diff` lists what some folders have that others lack, for example which folders of an archive aren't on a backup disk. `dup common` lists what both have.
@@ -12,30 +12,34 @@ It answers four questions:
 The report looks like this:
 
 ```
-┌─────────────────────┬──────────┬────────────────┐
-│ Delete              │     Size │ Identical to   │
-├─────────────────────┼──────────┼────────────────┤
-│ backups/2021/photos │ 41.2 GiB │ photos         │
-├─────────────────────┼──────────┼────────────────┤
-│ old-disk/music      │  8.7 GiB │ music          │
-└─────────────────────┴──────────┴────────────────┘
+94.2 GiB could be freed
+4 folders
+
+┌─────────────────────┬──────────┐
+│ Identical folders   │     Size │
+├─────────────────────┼──────────┤
+│ photos              │ 41.2 GiB │
+│ backups/2021/photos │          │
+│ old-disk/photos     │          │
+├─────────────────────┼──────────┤
+│ music               │  8.7 GiB │
+│ old-disk/music      │          │
+└─────────────────────┴──────────┘
 
 ┌──────────────────────┬─────────┬────────────────┐
-│ Delete               │    Size │ Contained in   │
+│ Folders              │    Size │ Contained in   │
 ├──────────────────────┼─────────┼────────────────┤
 │ old-laptop/Documents │ 3.1 GiB │ archive/laptop │
 └──────────────────────┴─────────┴────────────────┘
 
-3 folders; deleting all of them frees 53.0 GiB.
-
-┌─────────────────┬──────────┬───────────────────────┬─────────────────────┐
-│ Delete          │     Size │ Almost contained in   │ Except              │
-├─────────────────┼──────────┼───────────────────────┼─────────────────────┤
-│ old-disk/photos │ 39.8 GiB │ photos                │ 1 file (128.0 KiB): │
-│                 │          │                       │ 2019/IMG_0412.JPG   │
-└─────────────────┴──────────┴───────────────────────┴─────────────────────┘
-
 1 more folder can go except the files named, which have no copy in the other folder; that frees about 39.8 GiB more.
+
+┌───────────────────┬──────────┬───────────────────────┬─────────────────────┐
+│ Folders           │     Size │ Almost contained in   │ Except              │
+├───────────────────┼──────────┼───────────────────────┼─────────────────────┤
+│ old-disk/pictures │ 39.8 GiB │ photos                │ 1 file (128.0 KiB): │
+│                   │          │                       │ 2019/IMG_0412.JPG   │
+└───────────────────┴──────────┴───────────────────────┴─────────────────────┘
 ```
 
 ## Install

@@ -16,19 +16,19 @@ body { margin: 0; background: var(--bg); color: var(--ink);
        font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
 main { max-width: 1100px; margin: 0 auto; padding: 28px 16px 48px; }
 h1 { font-size: 20px; margin: 0; }
-h2 { font-size: 17px; margin: 0 0 4px; }
 .meta, .note { color: var(--soft); margin: 2px 0 0; }
 .big { font-size: clamp(30px, 6vw, 46px); font-weight: 700; line-height: 1.1; margin: 18px 0 2px; }
 section { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
           padding: 18px 20px; margin-top: 18px; }
 .scroll { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; margin-top: 10px; }
+table { border-collapse: collapse; width: 100%; }
 th, td { padding: 7px 10px; text-align: left; vertical-align: top; border-top: 1px solid var(--line); }
 th { color: var(--soft); font-weight: 600; border-top: 0; white-space: nowrap; }
 .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .path { font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
 .pairs { table-layout: fixed; margin-bottom: 22px; }
 .pairs .num { width: 110px; }
+.pairs tr.more td { border-top: 0; padding-top: 0; }
 .almost th:last-child, .almost td:last-child { width: 34%; }
 .note + .scroll { margin-top: 4px; }
 </style>

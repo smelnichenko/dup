@@ -58,12 +58,13 @@ def test_a_folder_is_equal_to_one_and_a_superset_of_another(tmp_path, pipeline, 
     assert pipeline.run("report", "--min-size", "0") == 0
     out = capsys.readouterr().out
     headers = [
-        [cell.strip() for cell in line.split("│")[1:4]]
+        [cell.strip() for cell in line.split("│")[1:-1]]
         for line in out.splitlines()
-        if "Delete" in line
+        if "│" in line and "Size" in line
     ]
-    assert headers == [["Delete", "Size", "Identical to"], ["Delete", "Size", "Contained in"]]
+    assert headers == [list(report.IDENTICAL), list(report.CONTAINED)]
     assert out.index("same/moved") < out.index("Contained in") < out.index("part")
+    assert " could be freed\n2 folders\n" in out
     assert [r.path for r in rep.rows] == [c.equals[0].path, c.subsets[0].path]
     assert all(r.also_in == c.path for r in rep.rows)
 
@@ -84,7 +85,7 @@ def test_limit_counts_rows(tmp_path, pipeline, capsys):
     assert len(rep.rows) == 1 and rep.total_rows == 2
     capsys.readouterr()
     assert pipeline.run("report", "--min-size", "0", "--limit", "1") == 0
-    assert "top 1 of 2 folders" in capsys.readouterr().out
+    assert "\ntop 1 of 2 folders\n" in capsys.readouterr().out
 
 
 def test_every_copy_counts(tmp_path, pipeline):
@@ -221,7 +222,8 @@ def test_a_folder_under_the_size_limit_is_counted_not_listed(tmp_path, pipeline,
     capsys.readouterr()
     assert pipeline.run("report", "--min-size", "300K") == 0
     out = capsys.readouterr().out
-    assert "12 more folders could go but are under 300.0 KiB each" in out and "small" not in out
+    assert "\n1 folder · 12 more under 300.0 KiB (720.0 KiB) not listed\n" in out
+    assert "small" not in out
 
 
 def almost_pool(base):
@@ -291,3 +293,31 @@ def test_the_page_and_the_csv_list_almost_rows(tmp_path, pipeline, capsys):
     rows = [line.split(",") for line in capsys.readouterr().out.strip().splitlines()]
     assert [row[3] for row in rows[1:]].count("almost") == 1
     assert next(row for row in rows if row[3] == "almost")[-1] == "1"
+
+
+def test_identical_folders_are_one_row(tmp_path, pipeline, capsys):
+    """Three identical folders are one set with one size, not two rows that repeat the third."""
+    base = tmp_path / "pool"
+    make_project(base / "a")
+    shutil.copytree(base / "a", base / "second copy")
+    shutil.copytree(base / "a", base / "third copy")
+    pipeline.all(str(base), hash_all=True)
+    rep = collections(pipeline)
+    assert names(base, rep.rows) == ["second copy", "third copy"]
+    capsys.readouterr()
+    assert pipeline.run("report", "--min-size", "0") == 0
+    out = capsys.readouterr().out
+    grid = [line for line in out.splitlines() if line.startswith("│")]
+    cells = [[cell.strip() for cell in line.split("│")[1:3]] for line in grid[1:]]
+    assert [c[0] for c in cells] == ["a", "second copy", "third copy"]
+    assert cells[0][1].endswith("KiB") and [c[1] for c in cells[1:]] == ["", ""]
+    assert sum(line.startswith("├") for line in out.splitlines()) == 1
+    assert " could be freed\n2 folders\n" in out
+
+    conn = pipeline.conn()
+    try:
+        page = report.render_html(report.build(conn, min_size=0))
+    finally:
+        conn.close()
+    assert "<th>Identical folders</th>" in page and "rowspan" not in page
+    assert page.count('<div class="path">') == 3

@@ -234,8 +234,8 @@ def test_cli_with_several_inputs(tmp_path, pipeline, capsys):
     assert pipeline.run("report", "--min-size", "0") == 0
     out = capsys.readouterr().out
     assert "for 2 inputs:" in out
-    row = next(line for line in out.splitlines() if "b/pics" in line)
-    assert [cell.strip() for cell in row.split("│")[1:4:2]] == ["a/photos", "b/pics"]
+    listed = [line.split("│")[1].strip() for line in out.splitlines() if line.startswith("│")]
+    assert listed[1:] == ["b/pics", "a/photos"]
     assert pipeline.run("forget", str(b)) == 0
     assert pipeline.run("report") == 2  # dirsig must run again after the inputs change
 
