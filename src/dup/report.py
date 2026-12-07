@@ -1,22 +1,8 @@
-"""Stage 4: group directories with equal signatures and rank the groups by space freed.
+"""`report`: the folders that can be deleted, and where their content stays.
 
-Groups don't overlap. Picture deleting all but one copy of every group, larger copies
-first: copies nested inside a copy that's already being deleted don't count again. So a group
-whose copies all sit inside the extra copies of a bigger group isn't listed at all, and the
-freed totals add up without counting anything twice.
-
-Members are decided in order of path length, so a directory's ancestors are always decided
-before it. In each group the first surviving member (shortest path, then alphabetical) is the
-kept copy; the other survivors are the extra copies. A member below an extra copy of another
-group is "covered": it's listed as such but frees nothing more.
-
-"Freed" is what deleting the extra copies would release: the allocated size of the distinct
-inodes across the surviving copies, minus the largest single copy. Copies that share inodes
-through hardlinks free little or nothing, and are counted but not listed. It is computed for
-all groups at once in DuckDB: one recursive query collects the files under every copy.
-
-The HTML format adds where the duplicates are: each top folder of each input with how much of
-its data has a copy. It is a static page with no script.
+A row per folder to delete, biggest first, in two tables: folders identical to another, and
+folders contained in a bigger one. `sets.py` decides which folders those are. The older view,
+non-overlapping groups of folders with equal signatures, is still computed for the JSON output.
 """
 
 import csv

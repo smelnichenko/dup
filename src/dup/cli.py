@@ -458,7 +458,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="run even if hashing isn't finished")
     p.set_defaults(func=cmd_dirsig)
 
-    p = sub.add_parser("report", parents=[common, progress], help="list duplicate trees")
+    p = sub.add_parser(
+        "report", parents=[common, progress], help="list the folders that can be deleted"
+    )
     p.add_argument(
         "--min-size",
         type=_size,
@@ -471,7 +473,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--format",
         choices=["text", "json", "csv", "html"],
         default="text",
-        help="html writes a page that also shows where the duplicates are (default: text)",
+        help="html writes the report as a page (default: text)",
     )
     p.add_argument(
         "-o",

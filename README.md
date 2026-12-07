@@ -9,6 +9,26 @@ It answers four questions:
 - **The same as a page:** `dup report --format html` writes the report as one static page.
 - **What is missing from a copy, and what is on both?** `dup diff` lists what some folders have that others lack, for example which folders of an archive aren't on a backup disk. `dup common` lists what both have.
 
+The report looks like this:
+
+```
+┌─────────────────────┬──────────┬────────────────┐
+│ Delete              │     Size │ Identical to   │
+├─────────────────────┼──────────┼────────────────┤
+│ backups/2021/photos │ 41.2 GiB │ photos         │
+├─────────────────────┼──────────┼────────────────┤
+│ old-disk/music      │  8.7 GiB │ music          │
+└─────────────────────┴──────────┴────────────────┘
+
+┌──────────────────────┬─────────┬────────────────┐
+│ Delete               │    Size │ Contained in   │
+├──────────────────────┼─────────┼────────────────┤
+│ old-laptop/Documents │ 3.1 GiB │ archive/laptop │
+└──────────────────────┴─────────┴────────────────┘
+
+3 folders; deleting all of them frees 53.0 GiB.
+```
+
 ## Install
 
 dup needs Python 3.13 or newer. From a checkout of this repository:
@@ -25,8 +45,9 @@ Its one compiled dependency is [DuckDB](https://duckdb.org), which has ready-mad
 dup scan /data /mnt/old-disk     # list every file; add or rescan folders
 dup scan /data --exclude .cache --exclude '*.tmp'   # leave names out, at any depth
 dup hash                         # read the files that could be duplicates
+dup hash --all                   # read every file that could have a copy; `report` needs it to find contained folders
 dup dirsig                       # work out each folder's signature
-dup report --min-size 1G         # folders that can be deleted, and where their content stays
+dup report --min-size 1G         # folders of at least 1 GiB that can be deleted, and where their content stays
 dup similar --min-share 80       # folders mostly contained in another
 dup report --format html -o dup.html   # the same as a page
 dup diff /data --against /mnt/old-disk   # what /data has that the disk lacks
@@ -39,7 +60,9 @@ dup forget /mnt/old-disk         # drop a folder from the index
 - **The index** is one file, `./dup.duckdb` by default; choose another with `--db`. It must not be inside a scanned folder.
 - **Folders you can't read** are recorded as errors and never matched. Run `scan` and `hash` with `sudo` to include them; the index is handed back to your user afterwards.
 - **Excluded names are remembered.** `--exclude` patterns are saved with the folder, so later scans of it skip the same names; give new ones to replace them, or `--no-exclude` to drop them. An excluded folder is never opened.
-- **Long runs are safe to stop.** A scan checkpoints about once a minute and resumes when you scan the same folder again. `hash` keeps every finished hash.
+- **Long runs are safe to stop,** with Ctrl-C or `kill`. A scan checkpoints about once a minute and resumes when you scan the same folder again. `hash` keeps every finished hash.
+- **A rescan that reads less replaces nothing.** If a folder that could be read last time can't be now, or a disk mounted inside the folder is gone, the scan stops and the index stays as it was. Pass `--accept-missing` if the files are really gone.
+- **It uses half of the machine by default:** half of its cores (`-j`) and half of its memory (`--memory`).
 - **Disks can come and go.** A disk that isn't mounted stays in the index, and its files are hashed when it is back.
 
 ## How it decides
@@ -48,6 +71,7 @@ dup forget /mnt/old-disk         # drop a folder from the index
 - **Only possible duplicates are read.** A folder whose sizes don't match any other folder's can't be a duplicate, so its files are never hashed. `hash --all` hashes every file whose size occurs more than once, which makes `similar` more accurate and is what `diff` needs. `hash --everything` reads every file, for when the copy to compare with is on a disk you will scan later.
 - **Matches are exact.** Files are compared by a full BLAKE2b hash, never by name, date or sampling.
 - **Every copy counts.** A folder is contained in another when the other holds at least as many files of every content, and identical when that holds both ways. Finding contained folders needs `hash --all`. Nothing listed for removal is inside or around a folder that holds its content, so removing all of it leaves those folders as they are.
+- **Small folders are counted, not listed.** A folder is a row of the report only if it is at least `--min-size` itself (100 MiB by default); the report says how many smaller ones could go as well.
 - **Attached disks should be mounted read-only or `noatime`.** dup opens files without updating their access time where the system allows it, but reading a symlink can't avoid it.
 - **A rescan keeps the hashes of unchanged files:** those at the same path with the same size and modification time. A file that was moved or renamed is read again.
 - **Hardlinks are one file,** so copies that are hardlinks of each other are counted as freeing nothing. This holds inside one scanned folder; across two separately scanned folders they count as copies.
@@ -59,7 +83,9 @@ dup uses nothing specific to one filesystem.
 | System | State |
 |---|---|
 | Linux | Tested on Debian 13 |
-| macOS, Windows, FreeBSD | Not tested yet |
+| FreeBSD | Tested on FreeBSD 14 |
+| macOS | Not tested yet |
+| Windows | Not supported |
 
 ## Development
 
