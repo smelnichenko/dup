@@ -78,13 +78,13 @@ dup forget /mnt/old-disk         # drop a folder from the index
 
 ## Where it runs
 
-dup uses nothing specific to one filesystem.
+dup uses nothing specific to one filesystem. The tests run on Linux and macOS for every push.
 
 | System | State |
 |---|---|
 | Linux | Tested on Debian 13 |
 | FreeBSD | Tested on FreeBSD 14 |
-| macOS | Not tested yet |
+| macOS | Tested on GitHub's macOS runners |
 | Windows | Not supported |
 
 ## Development
