@@ -6,10 +6,12 @@ they return plain tuples to the main process. This module imports only the stand
 so worker processes start fast.
 """
 
+import errno
 import hashlib
 import os
 import signal
 import stat
+import sys
 from collections import deque
 
 STAT_CHUNK = 512  # entries per stat task in pass 2
@@ -21,29 +23,67 @@ READ_BUF = 1 << 20
 
 def ignore_sigint() -> None:
     """Pool initializer: Ctrl-C reaches every process in the terminal's group; only the main
-    process should react, so it can stop the pool and save what's finished."""
+    process should react, so it can stop the pool and save what's finished. And a worker must
+    not outlive a main process that was killed outright: on Linux the kernel is asked to kill
+    it when the process that started it goes away."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            ctypes.CDLL(None).prctl(1, signal.SIGKILL)
+        except (OSError, AttributeError):
+            pass
 
 
 # ---- two-pass walking ------------------------------------------------------------------
-# Pass 1 lists folders using only what readdir returns (each name's type and inode number),
-# so files cost no lstat there. Pass 2 lstats all non-folders sorted by inode number: on ZFS
-# that sweeps the metadata (dnodes, 32 per 16 KB block) nearly sequentially.
+
+
+INT64 = (-(2**63), 2**63 - 1)
+_NOATIME = getattr(os, "O_NOATIME", 0)
+_SCANDIR_FD = os.scandir in os.supports_fd
+
+
+def clamp_ns(value: int) -> int:
+    """A timestamp as the index can hold it: int64 nanoseconds, the years 1677 to 2262."""
+    return max(INT64[0], min(INT64[1], value))
+
+
+def _open(path: bytes, flags: int) -> int:
+    """os.open that leaves the access time alone where the system lets it: reading must
+    not write to the disk. O_NOATIME is refused unless the file is ours or we are root."""
+    if _NOATIME:
+        try:
+            return os.open(path, flags | _NOATIME)
+        except PermissionError:
+            pass
+    return os.open(path, flags)
 
 
 def list_dirs(paths: list[bytes]) -> list[tuple]:
     """For each folder: (dev, ino, error, entries), entries being (name, inode number, type)
-    with type d, f, l or o, or ? when even a stat couldn't tell. The folder itself is lstat'ed
-    after listing it, which is cheap: listing just loaded its metadata."""
+    with type d, f, l or o, or ? when even a stat couldn't tell. The folder is opened as a
+    folder and never through a symlink, so one that was swapped for a link since its parent
+    was listed is an error, not a walk into somewhere else."""
     out = []
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     for path in paths:
         entries: list[tuple[bytes, int, str]] = []
         error = None
+        dev = ino = None
+        fd = None
         try:
-            with os.scandir(path) as it:
+            if _SCANDIR_FD:
+                fd = _open(path, flags)
+                st = os.fstat(fd)
+            else:
+                st = os.lstat(path)
+                if not stat.S_ISDIR(st.st_mode):
+                    raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+            dev, ino = st.st_dev, st.st_ino
+            with os.scandir(fd if fd is not None else path) as it:
                 for e in it:
-                    if e.name == b".zfs":  # ZFS snapshots, not the folder's contents
-                        continue
+                    name = os.fsencode(e.name)
                     try:
                         if e.is_dir(follow_symlinks=False):
                             kind = "d"
@@ -55,28 +95,31 @@ def list_dirs(paths: list[bytes]) -> list[tuple]:
                             kind = "o"
                     except OSError:
                         kind = "?"
-                    entries.append((e.name, e.inode(), kind))
+                    entries.append((name, e.inode(), kind))
         except OSError as e:
             error = str(e)
-        try:
-            st = os.lstat(path)
-            dev, ino = st.st_dev, st.st_ino
-        except OSError as e:
-            dev = ino = None
-            error = error or str(e)
+            if dev is None:
+                try:
+                    st = os.lstat(path)
+                    dev, ino = st.st_dev, st.st_ino
+                except OSError:
+                    pass
+        finally:
+            if fd is not None:
+                os.close(fd)
         out.append((dev, ino, error, entries))
     return out
 
 
 def stat_paths(items: list[tuple[int, bytes]]) -> list[tuple]:
-    """(id, mode, ino, size, blocks, mtime_ns, dev, symlink target, error) per (id, path). A
-    path that can't be stat'ed has mode None and the error."""
+    """(id, mode, ino, size, blocks, mtime_ns, dev, symlink target, error, link count) per
+    (id, path). A path that can't be stat'ed has mode None and the error."""
     rows = []
     for entry_id, path in items:
         try:
             st = os.lstat(path)
         except OSError as e:
-            rows.append((entry_id, None, None, None, None, None, None, None, str(e)))
+            rows.append((entry_id, None, None, None, None, None, None, None, str(e), None))
             continue
         target = error = None
         if stat.S_ISLNK(st.st_mode):
@@ -85,8 +128,8 @@ def stat_paths(items: list[tuple[int, bytes]]) -> list[tuple]:
             except OSError as e:
                 error = str(e)
         rows.append(
-            (entry_id, st.st_mode, st.st_ino, st.st_size, st.st_blocks, st.st_mtime_ns,
-             st.st_dev, target, error)
+            (entry_id, st.st_mode, st.st_ino, st.st_size, st.st_blocks, clamp_ns(st.st_mtime_ns),
+             st.st_dev, target, error, st.st_nlink)
         )  # fmt: skip
     return rows
 
@@ -109,12 +152,30 @@ def _read_exact(f, n: int) -> bytes:
     return b"".join(parts)
 
 
-def _open_checked(path: bytes, size: int, mtime_ns: int):
-    """Open a file, making sure it still has the size and mtime the scan saw. The inode number
-    isn't compared: some filesystems (FAT, exFAT) hand out new ones as they go."""
-    f = open(path, "rb", buffering=0)  # noqa: SIM115 - closed by the caller's with-block
+def _open_checked(path: bytes, size: int, mtime_ns: int, plain_dirs: set[bytes]):
+    """Open a file, making sure it is still the one the scan saw: a regular file at that
+    path with the same size and mtime. The inode number isn't compared: it may change
+    between mounts.
+
+    A scanned path holds no symlink (the input is a real path and the walk follows none), so
+    one that does now was changed since, and reading through it would hash another file.
+    `plain_dirs` remembers the folders already checked for that. O_NONBLOCK keeps a FIFO that
+    appeared at the path from hanging the open."""
+    parent = os.path.dirname(path)
+    if parent not in plain_dirs:
+        if os.path.realpath(parent) != parent:
+            raise Changed("changed since scan")
+        plain_dirs.add(parent)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = _open(path, flags)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EMLINK):
+            raise Changed("changed since scan") from None
+        raise
+    f = open(fd, "rb", buffering=0)  # noqa: SIM115 - closed by the caller's with-block
     st = os.fstat(f.fileno())
-    same = (st.st_size, st.st_mtime_ns) == (size, mtime_ns)
+    same = (st.st_size, clamp_ns(st.st_mtime_ns)) == (size, mtime_ns)
     if not stat.S_ISREG(st.st_mode) or not same:
         f.close()
         raise Changed("changed since scan")
@@ -154,13 +215,9 @@ def hash_full(f, size: int) -> bytes:
     return h.digest()
 
 
-# Lookahead: while one file is hashed, the next files of the batch are already open and ZFS
-# has been asked (POSIX_FADV_WILLNEED, an asynchronous prefetch in OpenZFS 2.2+) to read the
-# parts that will be hashed. One synchronous reader per process otherwise leaves the disks
-# mostly idle, waiting on one file at a time.
-AHEAD_FILES = 64  # files opened ahead of the one being hashed
-AHEAD_BYTES = 256 * 1024 * 1024  # prefetch requested ahead of it (ARC max is 30 GiB)
-PREFETCH_PER_FILE = 8 * 1024 * 1024  # ZFS's own sequential prefetch handles the rest
+AHEAD_FILES = 64
+AHEAD_BYTES = 256 * 1024 * 1024
+PREFETCH_PER_FILE = 8 * 1024 * 1024
 
 
 def prefetch_ranges(phase: str, size: int) -> list[tuple[int, int]]:
@@ -171,6 +228,8 @@ def prefetch_ranges(phase: str, size: int) -> list[tuple[int, int]]:
 
 
 def _advise(f, ranges: list[tuple[int, int]]) -> None:
+    if not hasattr(os, "posix_fadvise"):
+        return
     for offset, length in ranges:
         try:
             os.posix_fadvise(f.fileno(), offset, length, os.POSIX_FADV_WILLNEED)
@@ -186,6 +245,7 @@ def hash_batch(phase: str, items: list[tuple]) -> list[tuple]:
     ahead: deque = deque()  # (item, open file, prefetched bytes)
     ahead_bytes = 0
     todo = iter(items)
+    plain_dirs: set[bytes] = set()
     try:
         while True:
             # Keep the window full: open the next files and ask for their data ahead.
@@ -195,7 +255,7 @@ def hash_batch(phase: str, items: list[tuple]) -> list[tuple]:
                     break
                 fs, ino, size, mtime_ns, path = item
                 try:
-                    f = _open_checked(path, size, mtime_ns)
+                    f = _open_checked(path, size, mtime_ns, plain_dirs)
                 except (OSError, Changed) as e:
                     out.append((fs, ino, size, mtime_ns, None, None, str(e), 0))
                     continue

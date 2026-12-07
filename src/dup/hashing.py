@@ -24,7 +24,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import dataclass, field
 
-from dup import store, workers
+from dup import DupError, store, workers
 from dup.inputs import Disks
 from dup.scan import online_inputs, worker_pool
 from dup.store import DEFAULT_CORES, transaction
@@ -74,11 +74,19 @@ def _run_phase(conn, pool, phase: str, online: set[int], cores: int, progress: f
                 col.clear()
         last_write = time.monotonic()
 
-    def collect(futures) -> None:
+    def collect(futures, stopping: bool = False) -> None:
         nonlocal done_files, done_bytes
         for fut in futures:
-            if fut.cancelled() or fut.exception() is not None:
+            if fut.cancelled():
                 continue
+            failure = fut.exception()
+            if failure is not None:
+                if stopping:
+                    continue
+                raise DupError(
+                    f"a hash worker failed ({type(failure).__name__}: {failure}); its files"
+                    " aren't hashed. The hashes finished so far are saved: run `dup hash` again"
+                ) from failure
             for fs, ino, size, mtime_ns, partial, full, error, read in fut.result():
                 for col, value in zip(results, (fs, ino, size, mtime_ns, partial, full, error),
                                       strict=True):  # fmt: skip
@@ -137,7 +145,7 @@ def _run_phase(conn, pool, phase: str, online: set[int], cores: int, progress: f
     finally:
         # On an interrupt or an error, keep the batches already done; the workers are killed
         # (worker_pool) and the batches they were on are redone by the next run.
-        collect([fut for fut in pending if fut.done()])
+        collect([fut for fut in pending if fut.done()], stopping=True)
         write()
         store.drop_hash_todo(conn)
 
@@ -149,6 +157,7 @@ def hash_files(conn, *, cores: int = DEFAULT_CORES, progress: float = 15.0,
     duplicates (one `direct` phase), with `all_files` every file whose size is shared (a
     partial, then a full phase), with `everything` every file without a full hash (`every`)."""
     stats = HashStats()
+    cores = max(1, cores)
     if not all_files and not everything:
         ticker = Ticker(progress)
         if store.ensure_hash_scope(
@@ -162,6 +171,10 @@ def hash_files(conn, *, cores: int = DEFAULT_CORES, progress: float = 15.0,
                 " (--all hashes every one)"
             )
     online = online_inputs(conn, disks or Disks())
+    with transaction(conn):
+        again = store.retry_failed(conn, sorted(online))
+    if again:
+        log(f"hash: {again:,} files that couldn't be read before get another try")
     stats.offline_inputs = [
         path for input_id, path, _ in store.input_mounts(conn) if input_id not in online
     ]

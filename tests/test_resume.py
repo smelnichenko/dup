@@ -254,3 +254,48 @@ def test_stopping_kills_busy_workers_at_once():
     assert not any(proc.is_alive() for proc in procs)
     concurrent.futures.wait(futures, timeout=10)  # the pool marks them failed shortly after
     assert all(f.done() for f in futures)
+
+
+def test_hardlinks_stay_one_file_after_an_interruption_in_each_pass(
+    tmp_path, monkeypatch, interrupt_after
+):
+    """Every run of a scan numbers the disks anew. A snapshot tree of hardlinks listed partly
+    before and partly after the first interruption, and examined across the second, used to
+    come out as separate files: copies that seem to free space."""
+    tree = tmp_path / "tree"
+    make_project(tree / "daily.0")
+    for n in range(1, 7):
+        shutil.copytree(tree / "daily.0", tree / f"daily.{n}", copy_function=os.link)
+    clean, _ = run_scan(tmp_path / "clean.duckdb", tree)
+    distinct = clean.execute("SELECT count(*) FROM inodes").fetchone()[0]
+    clean.close()
+
+    undo = interrupt_after(4)  # pass 1
+    with pytest.raises(KeyboardInterrupt):
+        run_scan(tmp_path / "index.duckdb", tree)
+    undo()
+    monkeypatch.setattr(scan, "STAT_CHUNK", 3)
+    original = scan._Scanner.stated
+    original_append = store.append_scan_stats
+    saved = []
+
+    def append_scan_stats(conn, columns):
+        saved.append(len(columns[0]))
+        return original_append(conn, columns)
+
+    def stated(self, row):
+        if saved:  # a checkpoint has saved part of pass 2
+            raise KeyboardInterrupt
+        return original(self, row)
+
+    monkeypatch.setattr(store, "append_scan_stats", append_scan_stats)
+    monkeypatch.setattr(scan._Scanner, "stated", stated)
+    with pytest.raises(KeyboardInterrupt):  # pass 2
+        run_scan(tmp_path / "index.duckdb", tree)
+    monkeypatch.setattr(scan._Scanner, "stated", original)
+    monkeypatch.setattr(store, "append_scan_stats", original_append)
+
+    conn, (stats,) = run_scan(tmp_path / "index.duckdb", tree)
+    assert stats.resumed
+    assert conn.execute("SELECT count(*) FROM inodes").fetchone()[0] == distinct
+    conn.close()

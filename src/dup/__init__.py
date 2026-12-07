@@ -1,4 +1,4 @@
-"""Find duplicate directory trees on a ZFS pool. Report only: nothing is ever changed."""
+"""Find duplicate directory trees. Report only: nothing is ever changed."""
 
 __version__ = "0.1.0"
 

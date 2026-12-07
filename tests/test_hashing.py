@@ -1,8 +1,11 @@
 import os
 import shutil
+from concurrent.futures import Future
+
+import pytest
 
 from conftest import blob, scan_dirs, write
-from dup import hashing, inputs, scan, store
+from dup import DupError, hashing, inputs, scan, store, workers
 from dup.inputs import Disks
 
 
@@ -99,7 +102,7 @@ def test_a_moved_file_is_hashed_again_and_the_others_are_not(tmp_path):
 
 
 def test_hashes_survive_new_inode_numbers(tmp_path):
-    """What a FAT disk does at every mount: the same files come back under new numbers."""
+    """The same files come back under new inode numbers."""
     tree = tmp_path / "t"
     for name in "abc":
         write(tree / name, b"x" * 5000)
@@ -163,3 +166,114 @@ def test_everything_reads_each_unhashed_file_once_whatever_its_size(tmp_path):
     stats = hashing.hash_files(conn, cores=1, progress=0, all_files=True)
     assert stats.bytes_read == 7777  # only the copy: its size is known, the other's isn't
     assert hashes(conn, "copy-of-alone")[1] == hashes(conn, "alone")[1]
+
+
+def test_a_file_swapped_for_a_link_to_its_twin_is_an_error_not_a_copy(tmp_path):
+    """After the scan, `b` becomes a symlink to `a` (a dedupe tool does that). Reading through
+    it would give `b` the hash of `a` and report a folder of links as a real copy."""
+    tree = tmp_path / "t"
+    write(tree / "a", blob(1, 5000))
+    write(tree / "b", blob(1, 5000))
+    conn = scan_dirs(tmp_path / "index.duckdb", tree)
+    (tree / "b").unlink()
+    (tree / "b").symlink_to(tree / "a")
+    stats = hashing.hash_files(conn, cores=1, progress=0, all_files=True)
+    assert stats.errors == 1 and hashes(conn, "b")[2] == "changed since scan"
+    assert hashes(conn, "b")[1] is None
+
+
+def test_a_folder_swapped_for_a_link_makes_its_files_errors(tmp_path):
+    tree = tmp_path / "t"
+    write(tree / "one" / "a", blob(1, 5000))
+    write(tree / "two" / "b", blob(1, 5000))
+    conn = scan_dirs(tmp_path / "index.duckdb", tree)
+    shutil.rmtree(tree / "two")
+    (tree / "two").symlink_to(tree / "one")
+    (tree / "one" / "b").write_bytes(blob(1, 5000))
+    os.utime(tree / "one" / "b", ns=(1, (tree / "one" / "a").stat().st_mtime_ns))
+    hashing.hash_files(conn, cores=1, progress=0, all_files=True)
+    assert hashes(conn, "b")[2] == "changed since scan"
+
+
+def test_a_fifo_at_a_scanned_path_does_not_hang(tmp_path):
+    tree = tmp_path / "t"
+    write(tree / "a", blob(1, 5000))
+    write(tree / "b", blob(1, 5000))
+    conn = scan_dirs(tmp_path / "index.duckdb", tree)
+    (tree / "b").unlink()
+    os.mkfifo(tree / "b")
+    stats = hashing.hash_files(conn, cores=1, progress=0, all_files=True)
+    assert stats.errors == 1 and hashes(conn, "b")[2] == "changed since scan"
+
+
+def test_dates_far_outside_the_index_range_are_scanned_and_hashed(tmp_path):
+    """Old disks hold junk dates. They used to crash the scan."""
+    tree = tmp_path / "t"
+    write(tree / "a", blob(1, 5000))
+    write(tree / "b", blob(1, 5000))
+    os.utime(tree / "a", ns=(0, 2**63 + 10**15))  # past the year 2262
+    if (tree / "a").stat().st_mtime_ns < 2**63:
+        pytest.skip("this filesystem can't store a date that far out")
+    conn, stats = scan_and_hash(tmp_path, tree)
+    assert stats.errors == 0 and hashes(conn, "a")[1] == hashes(conn, "b")[1]
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOATIME"), reason="no O_NOATIME on this system")
+def test_scanning_and_hashing_leave_access_times_alone(tmp_path):
+    tree = tmp_path / "t"
+    write(tree / "sub" / "a", blob(1, 5000))
+    write(tree / "sub" / "b", blob(1, 5000))
+    old = 10**18  # 2001: access older than change, which is when relatime would update it
+    paths = [tree / "sub" / "a", tree / "sub" / "b", tree / "sub", tree]
+    for p in paths:
+        os.utime(p, ns=(old, p.stat().st_mtime_ns))
+    scan_and_hash(tmp_path, tree)
+    assert [p.stat().st_atime_ns for p in paths] == [old] * 4
+
+
+def test_hashing_works_without_posix_fadvise(tmp_path, monkeypatch):
+    """macOS and Windows have no such call: the hint is skipped, the hashes are the same."""
+    path = tmp_path / "f"
+    write(path, blob(1, 300_000))
+    st = path.stat()
+    item = (1, st.st_ino, st.st_size, st.st_mtime_ns, os.fsencode(path))
+    with_hint = workers.hash_batch("direct", [item])
+    monkeypatch.delattr(os, "posix_fadvise")
+    assert workers.hash_batch("direct", [item]) == with_hint and with_hint[0][6] is None
+
+
+def test_a_failed_batch_stops_the_run_instead_of_being_dropped(tmp_path):
+    tree = tmp_path / "t"
+    write(tree / "a", blob(1, 5000))
+    write(tree / "b", blob(1, 5000))
+    conn = scan_dirs(tmp_path / "index.duckdb", tree)
+
+    class BrokenPool:
+        def submit(self, fn, *args):
+            future = Future()
+            future.set_exception(RuntimeError("worker died"))
+            return future
+
+    with pytest.raises(DupError, match="a hash worker failed"):
+        hashing._run_phase(conn, BrokenPool(), "partial", {1}, 1, 0, hashing.HashStats())
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_a_file_that_could_not_be_read_gets_another_try(tmp_path):
+    """One run without the right access used to mark the file for good: later runs hashed
+    nothing and `dirsig` no longer refused. A file that changed since the scan stays marked."""
+    tree = tmp_path / "t"
+    write(tree / "a", blob(1, 5000))
+    write(tree / "b", blob(1, 5000))
+    write(tree / "c", blob(1, 5000))
+    conn = scan_dirs(tmp_path / "index.duckdb", tree)
+    os.chmod(tree / "b", 0)
+    write(tree / "c", blob(2, 6000))  # changed since the scan
+    try:
+        stats = hashing.hash_files(conn, cores=1, progress=0, all_files=True)
+        assert stats.errors == 2 and "Permission denied" in hashes(conn, "b")[2]
+    finally:
+        os.chmod(tree / "b", 0o644)
+    stats = hashing.hash_files(conn, cores=1, progress=0, all_files=True)
+    assert stats.errors == 0 and hashes(conn, "b")[1] == hashes(conn, "a")[1]
+    assert hashes(conn, "c")[2] == "changed since scan" and store.changed_count(conn) == 1

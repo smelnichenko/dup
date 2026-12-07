@@ -38,6 +38,13 @@ def plain(target: str | bytes | os.PathLike, disks: Disks) -> Input:
     return Input(path=path, mounted=disks.is_mount(path))
 
 
+def moved(path: bytes) -> bytes | None:
+    """Where a stored input's path leads now, if not to itself: the folder, or one above it,
+    has been replaced by a symlink since the scan (inputs are stored by their real path)."""
+    real = os.path.realpath(path)
+    return real if real != path else None
+
+
 def resolve(targets: Sequence[str], disks: Disks) -> list[Input]:
     found = [plain(t, disks) for t in targets]
     check_overlap(found)
@@ -55,6 +62,15 @@ def check_overlap(new: Sequence[Input], stored: Sequence[bytes] = ()) -> None:
     if len(set(paths)) < len(paths):
         dup = next(p for p in paths if paths.count(p) > 1)
         raise DupError(f"{show_path(dup)} is given twice")
+    for s in stored:
+        real = moved(s)
+        for p in paths if real is not None else ():
+            if within(p, real) or within(real, p):
+                raise DupError(
+                    f"{show_path(s)} is in the index and is now a link to {show_path(real)}, so"
+                    f" scanning {show_path(p)} would count the same files twice. Run"
+                    f" `dup forget {show_path(s)}` first"
+                )
     others = [p for p in stored if p not in set(paths)] + paths
     for p in paths:
         for q in others:

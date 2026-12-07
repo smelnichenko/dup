@@ -2,8 +2,8 @@ import os
 
 import pytest
 
-from conftest import scan_dirs, write
-from dup import DupError, inputs, scan, store, workers
+from conftest import blob, scan_dirs, write
+from dup import DupError, hashing, inputs, scan, store, workers
 from dup.inputs import Disks
 
 
@@ -171,3 +171,76 @@ def test_folder_queue_sweeps_in_inode_order_and_wraps():
     assert len(q) == 0
     q2 = scan.FolderQueue([item(1, 7, fs=2), item(2, 900, fs=1)])
     assert [q2.pop()[4] for _ in range(2)] == [1, 2]  # filesystem first
+
+
+KEPT = (  # entries, and how many of them have a hash
+    "SELECT count(*), count(i.full_hash) FROM entries e LEFT JOIN inodes i"
+    " ON i.fs = e.fs AND i.ino = e.ino AND e.kind = 'f'"
+)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_a_rescan_that_reads_less_replaces_nothing(tmp_path):
+    """A rescan without the access the first scan had (no sudo, say) used to drop the files it
+    couldn't reach, with their hashes, and exit 0."""
+    tree = tmp_path / "tree"
+    write(tree / "open" / "a", blob(1, 5000))
+    write(tree / "private" / "b", blob(1, 5000))
+    conn = do_scan(tmp_path, tree)
+    hashing.hash_files(conn, cores=1, progress=0, all_files=True)
+    before = conn.execute(KEPT).fetchone()
+    os.chmod(tree / "private", 0)
+    try:
+        with pytest.raises(DupError, match="read less than the last one"):
+            scan.scan(conn, [inputs.plain(tree, Disks())], progress=0)
+        after = conn.execute(KEPT).fetchone()
+        assert after == before and before[1] == 2
+        assert conn.execute("SELECT count(*) FROM scans").fetchone()[0] == 0  # dropped, not kept
+        scan.scan(conn, [inputs.plain(tree, Disks())], progress=0, accept_missing=True)
+        assert conn.execute("SELECT count(*) FROM entries WHERE kind = 'f'").fetchone()[0] == 1
+    finally:
+        os.chmod(tree / "private", 0o755)
+
+
+def test_a_rescan_of_a_folder_that_lost_all_its_files_is_refused(tmp_path):
+    tree = tmp_path / "tree"
+    write(tree / "a", blob(1, 5000))
+    conn = do_scan(tmp_path, tree)
+    (tree / "a").unlink()  # what an empty mount point looks like
+    with pytest.raises(DupError, match="has none now"):
+        scan.scan(conn, [inputs.plain(tree, Disks())], progress=0)
+    assert conn.execute("SELECT count(*) FROM entries WHERE kind = 'f'").fetchone()[0] == 1
+
+
+def test_a_disk_no_longer_mounted_inside_an_input_is_noticed(tmp_path):
+    """Inside the last scan, `pool/child` was another disk (its own number) with files. Now it
+    is an empty folder on its parent's disk: the child isn't mounted."""
+    conn = store.connect(tmp_path / "index.duckdb", create=True)
+    conn.execute(
+        "INSERT INTO inputs (path, scanned_at, dirs, files, bytes, errors)"
+        " VALUES ('/pool'::BLOB, 'then', 2, 1, 5, 0)"
+    )
+    for row in [
+        (1, None, b"pool", b"/pool", "d", 1, 1, 4, 0),
+        (2, 1, b"child", b"/pool/child", "d", 1, 2, 4, 1),
+        (3, 2, b"f", b"/pool/child/f", "f", 1, 2, 9, 2),
+        (4, 1, b"g", b"/pool/g", "f", 1, 1, 10, 1),
+    ]:
+        conn.execute(
+            "INSERT INTO entries (id, parent, name, path, kind, input, fs, ino, depth)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            row,
+        )
+    scan_id = store.create_scan(conn, b"/pool", True, "now")
+    store.append_scan_names(
+        conn,
+        [[scan_id] * 3, [11, 12, 13], [None, 11, 11], [b"pool", b"child", b"g"],
+         [b"/pool", b"/pool/child", b"/pool/g"], ["d", "d", "f"], [7, 7, 7], [4, 55, None],
+         [None, 55, 10], [0, 1, 1], [None] * 3],
+    )  # fmt: skip
+    store.append_scan_stats(
+        conn, [[scan_id], [13], ["f"], [7], [10], [5], [512], [1], [None], [None], [1]]
+    )
+    assert store.scan_losses(conn, scan_id, b"/pool") == [
+        (b"/pool/child", "held another disk last time and is empty now")
+    ]

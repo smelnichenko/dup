@@ -22,7 +22,7 @@ dup = "dup.cli:run"
 where = ["src"]
 
 [tool.setuptools.package-data]
-dup = ["graph.html", "migrations/*", "migrations/versions/*.py"]
+dup = ["report.html", "migrations/*", "migrations/versions/*.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

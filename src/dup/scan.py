@@ -14,11 +14,7 @@ process does all database work through store.py:
 
   list  walk the folders using only what readdir returns (each name's type and inode
         number); a file costs nothing here beyond its directory entry
-  stat  lstat every non-folder in the order of the inode numbers readdir gave. Where that
-        number says where the metadata is (ZFS, ext4, XFS, btrfs, NTFS), this sweeps it
-        nearly sequentially instead of jumping around in directory order: on ZFS a file's
-        metadata sits at a position given by its object number, 32 to a 16 KB block. FAT and
-        exFAT number files as they are listed, so there it comes out as listing order.
+  stat  lstat every non-folder in the order of the inode numbers readdir gave
 
 A scan checkpoints about once a minute into its own tables (scans, scan_names, scan_stack,
 scan_stats), invisible to every other stage. Interrupted, it resumes in the pass it was in
@@ -118,7 +114,11 @@ def check_output(conn, path, what: str = "database", new=()) -> None:
 def input_online(path: bytes, mounted: bool | None, disks: Disks) -> bool:
     """Is this input readable now, with its disk where it was when scanned? `mounted` is
     whether its folder was a mount point then (None: not recorded)."""
-    return os.path.isdir(path) and mounted in (None, disks.is_mount(path))
+    return (
+        os.path.isdir(path)
+        and os.path.realpath(path) == path
+        and mounted in (None, disks.is_mount(path))
+    )
 
 
 def online_inputs(conn, disks: Disks) -> set[int]:
@@ -132,9 +132,7 @@ def online_inputs(conn, disks: Disks) -> set[int]:
 class FolderQueue:
     """Folders waiting to be listed, served in elevator order over (filesystem, inode number):
     sweep upward from the current position and wrap around when nothing is left ahead. A
-    folder's metadata (and a small folder's directory block) sits by object number on ZFS, so
-    this reads them roughly in disk order; a newly found folder behind the current position
-    waits for the next sweep instead of making the disks jump back.
+    newly found folder behind the current position waits for the next sweep.
 
     Items: (id, parent, name, path, parent fs, depth, inode number from the parent's readdir).
     """
@@ -194,8 +192,7 @@ class _Scanner:
     def fs_for_dev(self, st_dev: int) -> int:
         """The index's number for the disk a `st_dev` belongs to: a new one the first time
         this run of the scan meets that device. A resumed scan starts with no numbers, so the
-        rest of each disk gets a new one: by then the device numbers may belong to other
-        disks (a reboot) and the inode numbers to other files (a FAT disk mounted again)."""
+        rest of each disk gets a new one."""
         fid = self.dev_ids.get(st_dev)
         if fid is None:
             fid = self.dev_ids[st_dev] = store.next_disk_id(self.conn)
@@ -229,9 +226,10 @@ class _Scanner:
                                depth, error))  # fmt: skip
         self.listed_names += 1
 
-    def add_stat(self, entry_id, kind, fs, ino, size, alloc, mtime_ns, target, error) -> None:
+    def add_stat(self, entry_id, kind, fs, ino, size, alloc, mtime_ns, target, error,
+                 nlink=None) -> None:  # fmt: skip
         self._add(self.stats_rows, (self.scan_id, entry_id, kind, fs, ino, size, alloc,
-                                    mtime_ns, target, error))  # fmt: skip
+                                    mtime_ns, target, error, nlink))  # fmt: skip
 
     def commit_point(self) -> None:
         """Commit everything so far, plus the folders still to list."""
@@ -316,7 +314,7 @@ class _Scanner:
 
     def stated(self, row: tuple) -> None:
         """Record one lstat result."""
-        entry_id, mode, ino, size, blocks, mtime_ns, dev, target, error = row
+        entry_id, mode, ino, size, blocks, mtime_ns, dev, target, error, nlink = row
         if mode is None:
             self.stats.errors += 1
             self.add_stat(entry_id, "x", None, None, None, None, None, None, error)
@@ -325,7 +323,7 @@ class _Scanner:
         if stat.S_ISREG(mode):
             self.stats.files += 1
             self.stats.bytes += size
-            self.add_stat(entry_id, "f", fs, ino, size, blocks * 512, mtime_ns, None, None)
+            self.add_stat(entry_id, "f", fs, ino, size, blocks * 512, mtime_ns, None, None, nlink)
         elif stat.S_ISLNK(mode):
             self.stats.symlinks += 1
             self.add_stat(entry_id, "l", fs, ino, None, None, None, target, error)
@@ -427,9 +425,16 @@ def _finalize(conn, inp: Input, scan_id: int) -> ScanStats:
     return s
 
 
-def scan_input(conn, inp: Input, disks: Disks, progress: float = 15.0,
-               cores: int = DEFAULT_CORES, restart: bool = False,
-               checkpoint: float | None = None) -> ScanStats:  # fmt: skip
+def scan_input(
+    conn,
+    inp: Input,
+    disks: Disks,
+    progress: float = 15.0,
+    cores: int = DEFAULT_CORES,
+    restart: bool = False,
+    checkpoint: float | None = None,
+    accept_missing: bool = False,
+) -> ScanStats:
     pending = store.pending_scan(conn, inp.path)
     if pending and restart:
         with transaction(conn):
@@ -463,7 +468,14 @@ def scan_input(conn, inp: Input, disks: Disks, progress: float = 15.0,
             scanner.list_pass()
             store.set_scan_phase(conn, scan_id, "stat")
             scanner.commit_point()  # pass 1 is safe from here on
+        else:
+            store.redo_linked(conn, scan_id)
         scanner.stat_pass()
+        lost = [] if accept_missing else store.scan_losses(conn, scan_id, inp.path)
+        if lost:
+            store.discard_scan(conn, scan_id)
+            store.commit(conn)
+            raise DupError(_lost_message(inp.path, lost))
         stats = _finalize(conn, inp, scan_id)
         store.commit(conn)
     except BaseException:
@@ -473,9 +485,28 @@ def scan_input(conn, inp: Input, disks: Disks, progress: float = 15.0,
     return stats
 
 
-def scan(conn, inputs: Sequence[Input], *, disks: Disks | None = None,
-         progress: float = 15.0, cores: int = DEFAULT_CORES, restart: bool = False,
-         checkpoint: float | None = None) -> list[ScanStats]:  # fmt: skip
+def _lost_message(path: bytes, lost: list[tuple[bytes, str]]) -> str:
+    shown = "; ".join(f"{show_path(p)} {why}" for p, why in lost[:3])
+    more = f"; and {len(lost) - 3:,} more" if len(lost) > 3 else ""
+    return (
+        f"this scan of {show_path(path)} read less than the last one ({shown}{more}). Replacing"
+        " the input now would drop those files and their hashes, so the index is left as it"
+        " was. Scan again with the access the last scan had (sudo? is everything mounted?),"
+        " or pass --accept-missing if they are really gone"
+    )
+
+
+def scan(
+    conn,
+    inputs: Sequence[Input],
+    *,
+    disks: Disks | None = None,
+    progress: float = 15.0,
+    cores: int = DEFAULT_CORES,
+    restart: bool = False,
+    checkpoint: float | None = None,
+    accept_missing: bool = False,
+) -> list[ScanStats]:
     """Scan each input in turn, adding it to the index or replacing it there."""
     disks = disks or Disks()
     check_overlap(inputs, store.known_paths(conn))
@@ -483,11 +514,18 @@ def scan(conn, inputs: Sequence[Input], *, disks: Disks | None = None,
         reason = changed_filesystem(conn, inp, include_pending=not restart)
         if reason:
             raise DupError(reason)
-    return [scan_input(conn, inp, disks, progress, cores, restart, checkpoint) for inp in inputs]
+    return [
+        scan_input(conn, inp, disks, progress, cores, restart, checkpoint, accept_missing)
+        for inp in inputs
+    ]
 
 
-def _candidates(target: str) -> set[bytes]:
-    return {os.path.abspath(os.fsencode(target)), os.path.realpath(os.fsencode(target))}
+def _candidates(target: str) -> list[bytes]:
+    """The paths an input named like this may be stored under: as typed, then where that
+    leads."""
+    typed = os.path.abspath(os.fsencode(target))
+    real = os.path.realpath(os.fsencode(target))
+    return [typed] if real == typed else [typed, real]
 
 
 def find_input(conn, target: str) -> tuple[int, bytes] | None:
@@ -499,8 +537,11 @@ def forget(conn, targets: Sequence[str]) -> list[bytes]:
     is touched."""
     input_ids, scan_ids, paths = [], [], []
     for t in targets:
-        hit = store.find_input(conn, _candidates(t))
-        pending = store.find_scan(conn, _candidates(t))
+        for candidate in _candidates(t):
+            hit = store.find_input(conn, [candidate])
+            pending = store.find_scan(conn, [candidate])
+            if hit or pending:
+                break
         if hit is None and pending is None:
             raise DupError(f"{t} isn't an input in the index (see `dup status`)")
         if hit:

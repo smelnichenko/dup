@@ -7,7 +7,7 @@ import shutil
 import pytest
 
 from conftest import blob, make_project, write
-from dup import DupError, cli, dirsig, graph, hashing, inputs, report, scan, store
+from dup import DupError, cli, dirsig, hashing, inputs, report, scan, store
 from dup.inputs import Disks
 
 
@@ -146,8 +146,7 @@ def test_hashing_waits_for_unplugged_disks_and_force_stays_conservative(tmp_path
 
 
 def test_a_rescan_keeps_hashes_when_every_inode_number_has_changed(tmp_path):
-    """What a FAT disk does when it is mounted again. Hashes are kept by path, size and mtime,
-    so nothing is read again."""
+    """Hashes are kept by path, size and mtime, so nothing is read again."""
     conn, disks, hdd1, hdd2 = setup_disks(tmp_path)
     scan_both(conn, disks, hdd1, hdd2)
     assert len(finish(conn, disks).groups) == 1
@@ -212,14 +211,14 @@ def test_forget_removes_an_input_and_its_inodes(tmp_path):
 
 
 def test_short_names_tell_inputs_apart():
-    names = graph.short_names([b"/tank/data", b"/mnt/hdd1", b"/mnt/a/backup", b"/m/b/backup"])
+    names = report.short_names([b"/tank/data", b"/mnt/hdd1", b"/mnt/a/backup", b"/m/b/backup"])
     assert names == {
         b"/tank/data": b"data",
         b"/mnt/hdd1": b"hdd1",
         b"/mnt/a/backup": b"a/backup",
         b"/m/b/backup": b"b/backup",
     }
-    assert graph.short_names([b"/"]) == {b"/": b"/"}
+    assert report.short_names([b"/"]) == {b"/": b"/"}
 
 
 def test_cli_with_several_inputs(tmp_path, pipeline, capsys):
@@ -235,8 +234,11 @@ def test_cli_with_several_inputs(tmp_path, pipeline, capsys):
     assert pipeline.run("report", "--min-size", "0") == 0
     out = capsys.readouterr().out
     assert "for 2 inputs:" in out
-    data = graph.build_data(pipeline.conn(), min_size=0, max_groups=10)
-    assert sorted(data["groups"][0]["labels"]) == ["a/photos", "b/pics"]
+    conn = pipeline.conn()
+    listed = report.areas(conn, report.build(conn, min_size=0))
+    conn.close()
+    assert [a.label for a in listed] == ["a/photos", "b/pics"]  # led by each input's name;
+    # both are copies as a whole, so no sub-folder is listed under them
     assert pipeline.run("forget", str(b)) == 0
     assert pipeline.run("report") == 2  # dirsig must run again after the inputs change
 
@@ -251,7 +253,7 @@ def test_our_files_stay_out_of_every_input(tmp_path):
     with pytest.raises(DupError, match="inside the input"):
         scan.check_output(conn, data / "backups" / "index.duckdb")
     with pytest.raises(DupError, match="inside the input"):
-        scan.check_output(conn, data / "backups" / "sub" / "map.html", "graph file")
+        scan.check_output(conn, data / "backups" / "sub" / "page.html", "report file")
     scan.check_output(conn, data / "index.duckdb")  # beside the input is fine
     scan.check_output(conn, other / "index.duckdb")
 
@@ -275,10 +277,9 @@ def test_an_interrupted_scan_resumes_only_with_its_disk_in_place(tmp_path, monke
 
 
 def test_a_resumed_scan_numbers_its_disks_anew(tmp_path, monkeypatch):
-    """After an interruption the device numbers may belong to other disks (a reboot) and the
-    inode numbers to other files (a FAT disk mounted again), so nothing listed before is
-    matched with anything listed after. Hardlinks are still one file: files get their disk in
-    pass 2, where the links of one file are examined side by side."""
+    """After an interruption the device and inode numbers may mean something else, so nothing
+    listed before is matched with anything listed after. Hardlinks are still one file: files
+    get their disk in pass 2, where the links of one file are examined side by side."""
     conn, disks, hdd1, _ = setup_disks(tmp_path)
     os.link(hdd1 / "photos" / "readme.txt", hdd1 / "photos" / "src" / "lib" / "readme.link")
     undo = interrupt_after(monkeypatch, 2)
@@ -301,3 +302,29 @@ def test_a_resumed_scan_numbers_its_disks_anew(tmp_path, monkeypatch):
         "SELECT (SELECT COUNT(*) FROM entries WHERE kind = 'f'), (SELECT COUNT(*) FROM inodes)"
     ).fetchone()
     assert n_inodes == n_files - 1  # the hardlink is one file
+
+
+def test_an_input_replaced_by_a_link_is_not_scanned_twice(tmp_path, capsys):
+    """The files moved to another disk and a link was left behind. Following it would add the
+    same files as a second input and report them as two copies, with the link as the keeper."""
+    data, big = tmp_path / "data", tmp_path / "bigdisk"
+    make_project(data / "photos")
+    big.mkdir()
+    conn = store.connect(tmp_path / "index.duckdb", create=True)
+    disks = FakeDisks()
+    scan_one(conn, data / "photos", disks)
+    shutil.move(data / "photos", big / "photos")
+    (data / "photos").symlink_to(big / "photos")
+
+    assert scan.online_inputs(conn, disks) == set()  # no longer where it was scanned
+    assert cli._rescan_all(conn, set(), disks) == []
+    assert "is now a link to" in capsys.readouterr().err
+    with pytest.raises(DupError, match="is now a link to"):
+        scan_one(conn, big / "photos", disks)
+
+    # `forget` takes the path as typed, which is the stored one, not where it leads now
+    assert scan.forget(conn, [str(data / "photos")]) == [os.fsencode(data / "photos")]
+    scan_one(conn, big / "photos", disks)
+    assert [p for (p,) in conn.execute("SELECT path FROM inputs").fetchall()] == [
+        os.fsencode(big / "photos")
+    ]

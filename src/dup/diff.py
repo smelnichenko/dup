@@ -46,6 +46,7 @@ class TopFolder:
     bytes: int
     missing_files: int
     missing_bytes: int
+    unread: int
     is_set_folder: bool  # one of the folders given as A, not a folder inside one
 
 
@@ -70,7 +71,7 @@ class DiffReport:
     there_files: int
     there_bytes: int
     missing_once: int  # missing bytes, counting each content once
-    undecided: int  # unreadable files
+    undecided: int
     undecided_examples: list[tuple[bytes, str]]
     forced: bool  # built although `hash --all` wasn't complete
     unhashed: int  # files `hash --all` still has to read
@@ -183,18 +184,22 @@ def _names(paths: Sequence[bytes]) -> str:
 
 
 def _state(t: TopFolder, by_size: bool = False) -> str:
+    """What is known about a folder. "all there" and "empty" are only said when everything
+    below it could be read; by size alone nothing is ever known to be there."""
+    unread = f"{t.unread:,} unreadable" if t.unread else ""
     if t.files == 0:
-        return "empty"
-    if t.missing_files == t.files:
+        return unread or "empty"
+    if t.missing_files == t.files and not t.unread:
         return "missing"
-    if by_size:  # only what is missing is certain
+    if by_size:
         if t.missing_files == 0:
             return "may all be there"
         return f"at least {fmt_bytes(t.missing_bytes)} missing, the rest may be there"
     if t.missing_files == 0:
-        return "all there"
+        return f"the rest is there, {unread}" if unread else "all there"
     there = 100 * (t.bytes - t.missing_bytes) / t.bytes if t.bytes else 0.0
-    return f"{min(there, 99.9):.1f}% there, {fmt_bytes(t.missing_bytes)} missing"
+    said = f"{min(there, 99.9):.1f}% there, {fmt_bytes(t.missing_bytes)} missing"
+    return f"{said}, {unread}" if unread else said
 
 
 def write_text(rep: DiffReport, out=None) -> None:
@@ -239,8 +244,8 @@ def write_text(rep: DiffReport, out=None) -> None:
     )
     if rep.undecided:
         print(
-            f"{rep.undecided:,} files couldn't be read, so they're neither counted as there"
-            " nor as missing, for example:",
+            f"{rep.undecided:,} files or folders couldn't be read, so what they hold is"
+            " neither counted as there nor as missing, for example:",
             file=out,
         )
         for path, error in rep.undecided_examples:
@@ -257,7 +262,18 @@ def write_text(rep: DiffReport, out=None) -> None:
 
     count = rep.missing_files if rep.show == "missing" else rep.there_files
     if not count:
-        print("\nNothing is missing." if rep.show == "missing" else "\nNothing is there.", file=out)
+        if rep.show != "missing":
+            said = "Nothing is there."
+        elif rep.by_size:
+            said = "Nothing is certainly missing. Whether the rest is there, only hashing tells."
+        elif rep.undecided:
+            said = (
+                f"Nothing that could be read is missing, but {rep.undecided:,} files or folders"
+                " couldn't be read."
+            )
+        else:
+            said = "Nothing is missing."
+        print(f"\n{said}", file=out)
         return
     heading = "Missing" if rep.show == "missing" else "In both"
     if rep.by_size:

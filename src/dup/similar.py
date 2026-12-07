@@ -69,7 +69,7 @@ def _samples(conn, k: int, max_depth: int,
     for depth in range(max_depth, -1, -1):
         store.sample_level(conn, depth, k + 1)
         if ticker.due():
-            log(f"similar: sampled depth {depth} of {max_depth}")
+            log(f"sampling folders: depth {depth} of {max_depth}")
     samples: dict[int, list[tuple[float, str, int]]] = defaultdict(list)
     for d, key, rank, size in store.collect_samples(conn):
         samples[d].append((rank, key, size))
@@ -118,17 +118,10 @@ def _scores(
     return scores, exact
 
 
-def build(
-    conn,
-    *,
-    min_size: int,
-    min_share: float,
-    limit: int | None = None,
-    k: int = K,
-    progress: float = 15.0,
-) -> SimilarReport:
-    store.require_signatures(conn)
-    inputs = load_inputs(conn)
+def _measure(conn, min_size: int, k: int, progress: float):
+    """Sample every big folder and look its sample up: (info, chain, scores, exact), where
+    info is {id: (path, bytes, sig)}, chain[d] is d with its big ancestors, and scores and
+    exact are what `_scores` returns."""
     info = store.big_dirs(conn, min_size)
     try:
         max_depth = store.prepare_similar(conn, list(info))
@@ -151,6 +144,38 @@ def build(
             node = big_parent[node]
         chain[d] = frozenset(up)
     scores, exact = _scores(samples, copies, chain, k)
+    return info, chain, scores, exact
+
+
+def contained(
+    conn, *, min_size: int, k: int = K, progress: float = 15.0
+) -> list[tuple[bytes, bytes, bool]]:
+    """Candidate subsets for `report`: (a, b, same signature) where every sampled content of
+    the big folder a also has a copy in the big folder b, neither is inside the other, and no
+    folder inside b holds them all as well. A sample can only propose: it says nothing about
+    the files it left out, nor about how many copies each side has. `report` counts those."""
+    info, chain, scores, _ = _measure(conn, min_size, k, progress)
+    pairs: list[tuple[bytes, bytes, bool]] = []
+    for a, row in scores.items():
+        full = [b for b, (s, _, _) in row.items() if s >= 1.0 - 1e-9 and a not in chain[b]]
+        for b in full:
+            if not any(b2 != b and b in chain[b2] for b2 in full):
+                pairs.append((info[a][0], info[b][0], info[a][2] == info[b][2]))
+    return sorted(pairs)
+
+
+def build(
+    conn,
+    *,
+    min_size: int,
+    min_share: float,
+    limit: int | None = None,
+    k: int = K,
+    progress: float = 15.0,
+) -> SimilarReport:
+    store.require_signatures(conn)
+    inputs = load_inputs(conn)
+    info, chain, scores, exact = _measure(conn, min_size, k, progress)
 
     def share(a: int, b: int) -> float:
         return scores.get(a, {}).get(b, (0.0, 0.0, 0.0))[0]

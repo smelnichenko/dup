@@ -255,3 +255,51 @@ def test_by_size_previews_what_is_certainly_missing_without_any_hash(tmp_path, p
     assert pipeline.run("diff", str(a), "--against", str(b), "--by-size", "--min-size", "0") == 0
     out = capsys.readouterr().out
     assert "PREVIEW BY SIZE" in out and "Certainly missing, biggest first" in out
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_what_could_not_be_read_is_never_called_there(tmp_path, pipeline, capsys):
+    """A folder the scan couldn't list holds files nobody knows about. `diff` used to call it
+    "empty", its parent "all there", and close with "Nothing is missing."."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    files(a / "open", 1, 2)
+    files(a / "locked", 2, 2)
+    shutil.copytree(a / "open", b / "open")
+    os.chmod(a / "locked", 0)
+    try:
+        pipeline.all(str(a), str(b), hash_all=True)
+    finally:
+        os.chmod(a / "locked", 0o755)
+    rep = run(pipeline, [a], [b])
+    assert rep.missing_files == 0 and rep.undecided == 1
+    states = {os.path.basename(t.path): diff._state(t) for t in rep.top}
+    assert states[b"locked"] == "1 unreadable" and states[b"open"] == "all there"
+    assert states[b"a"] == "the rest is there, 1 unreadable"
+    capsys.readouterr()
+    assert pipeline.run("diff", str(a), "--against", str(b), "--min-size", "0") == 0
+    out = capsys.readouterr().out
+    assert "Nothing is missing." not in out and "couldn't be read" in out
+
+
+def test_by_size_never_says_nothing_is_missing(tmp_path, pipeline, capsys):
+    a, b = tmp_path / "a", tmp_path / "b"
+    write(a / "x.bin", blob(1, 40_000))
+    write(b / "y.bin", blob(2, 40_000))  # the same size, other content
+    assert pipeline.run("scan", str(a), str(b), "--progress", "0") == 0
+    capsys.readouterr()
+    assert pipeline.run("diff", str(a), "--against", str(b), "--by-size") == 0
+    out = capsys.readouterr().out
+    assert "Nothing is certainly missing" in out and "Nothing is missing." not in out
+
+
+def test_top_folders_stay_under_their_own_set_folder(tmp_path, pipeline):
+    """`backup-2019` sorts between `backup` and `backup/x` byte by byte; the table must not."""
+    base = tmp_path / "pool"
+    files(base / "backup" / "x", 1, 2)
+    files(base / "backup-2019" / "y", 2, 2)
+    files(base / "other", 3, 2)
+    pipeline.all(str(base), hash_all=True)
+    rep = run(pipeline, [base / "backup", base / "backup-2019"], [base / "other"])
+    assert [os.path.relpath(os.fsdecode(t.path), base) for t in rep.top] == [
+        "backup", "backup/x", "backup-2019", "backup-2019/y",
+    ]  # fmt: skip

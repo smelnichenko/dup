@@ -30,6 +30,7 @@ Tables:
 
 import contextlib
 import os
+import stat
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -38,8 +39,8 @@ import duckdb
 
 from dup import DupError
 
-DEFAULT_CORES = 4  # worker processes and DuckDB threads, unless -j says otherwise
-DEFAULT_MEMORY = "8GB"
+DEFAULT_CORES = max(1, (os.cpu_count() or 2) // 2)
+DEFAULT_MEMORY = "50%"
 
 ENTRY_COLUMNS = (
     "id", "parent", "name", "path", "kind", "input", "fs", "ino", "size", "alloc", "mtime_ns",
@@ -48,7 +49,8 @@ ENTRY_COLUMNS = (
 STACK_COLUMNS = ("scan", "id", "parent", "name", "path", "fs", "depth", "d_ino")
 NAME_COLUMNS = ("scan", "id", "parent", "name", "path", "kind", "fs", "ino", "d_ino", "depth",
                 "error")  # fmt: skip
-STAT_COLUMNS = ("scan", "id", "kind", "fs", "ino", "size", "alloc", "mtime_ns", "target", "error")
+STAT_COLUMNS = ("scan", "id", "kind", "fs", "ino", "size", "alloc", "mtime_ns", "target", "error",
+                "nlink")  # fmt: skip
 RESULT_COLUMNS = ("fs", "ino", "size", "mtime_ns", "partial", "full_hash", "error")
 
 # The schema lives in Alembic revisions: migrations/versions/ (0001_initial.py is the base).
@@ -64,6 +66,10 @@ def connect(
 ) -> duckdb.DuckDBPyConnection:
     """Open the index. Transactions are explicit: use `transaction()`."""
     path = Path(path).absolute()
+    if path.is_dir():
+        raise DupError(f"{path} is a folder; --db names the index file")
+    if "?" in str(path):
+        raise DupError(f"the index path can't contain '?': {path}")
     if not create and not path.exists():
         raise DupError(f"no index at {path}: run `dup scan` first")
     if path.exists() and path.open("rb").read(16) == b"SQLite format 3\x00":
@@ -80,7 +86,7 @@ def connect(
     try:
         conn = duckdb.connect(str(path), config=config)
     except duckdb.IOException as e:
-        if "lock" in str(e).lower():
+        if _held_by_another(e):
             raise DupError(
                 f"{path} is in use by another dup process (probably a scan or hash still running);"
                 " try again when it has finished"
@@ -99,18 +105,27 @@ def _upgrade_schema(path: Path) -> None:
     file. Runs before duckdb.connect; Alembic's connection is closed by then."""
     from alembic import command
     from alembic.config import Config
+    from sqlalchemy.engine import URL
 
     cfg = Config(str(MIGRATIONS / "alembic.ini"))
-    cfg.set_main_option("sqlalchemy.url", f"duckdb:///{path}")
+    url = URL.create("duckdb", database=str(path)).render_as_string(hide_password=False)
+    cfg.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
     try:
         command.upgrade(cfg, "head")
     except Exception as e:
-        if "lock" not in str(e).lower():
+        if not _held_by_another(e):
             raise
         raise DupError(
             f"{path} is in use by another dup process (probably a scan or hash still running);"
             " try again when it has finished"
         ) from None
+
+
+def _held_by_another(error: Exception) -> bool:
+    """Is this DuckDB's "another process holds the lock"? Other open errors, such as a damaged
+    file, mention blocks, so the word alone doesn't tell."""
+    text = str(error).lower()
+    return "could not set lock" in text or "conflicting lock" in text
 
 
 @contextlib.contextmanager
@@ -120,7 +135,7 @@ def transaction(conn: duckdb.DuckDBPyConnection) -> Iterator[duckdb.DuckDBPyConn
     try:
         yield conn
     except BaseException:
-        conn.execute("ROLLBACK")
+        rollback(conn)
         raise
     conn.execute("COMMIT")
 
@@ -148,18 +163,22 @@ def append(conn, table: str, columns: Sequence[str], values: Sequence[list]) -> 
 
 def fix_owner(path: str | os.PathLike, suffixes: tuple[str, ...] = ("", ".wal", ".tmp")) -> None:
     """Under sudo, hand files we wrote back to the invoking user, so they can use them
-    without root."""
+    without root. Only ever our own: the file itself (never a folder, never through a link)
+    and, for the ".tmp" suffix, DuckDB's spill folder with what is in it."""
     uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
-    if os.geteuid() != 0 or not uid or not gid:
+    if not hasattr(os, "geteuid") or os.geteuid() != 0 or not uid or not gid:
         return
     for suffix in suffixes:
         target = f"{os.fspath(path)}{suffix}"
-        with contextlib.suppress(FileNotFoundError):
-            os.chown(target, int(uid), int(gid))
-            if os.path.isdir(target):
+        with contextlib.suppress(OSError):
+            mode = os.lstat(target).st_mode
+            if stat.S_ISREG(mode):
+                os.lchown(target, int(uid), int(gid))
+            elif suffix == ".tmp" and stat.S_ISDIR(mode):
+                os.lchown(target, int(uid), int(gid))
                 for root, dirs, files in os.walk(target):
                     for name in dirs + files:
-                        with contextlib.suppress(FileNotFoundError):
+                        with contextlib.suppress(OSError):
                             os.lchown(os.path.join(root, name), int(uid), int(gid))
 
 
@@ -172,7 +191,10 @@ def commit(conn) -> None:
 
 
 def rollback(conn) -> None:
-    conn.execute("ROLLBACK")
+    """Back to the last commit. DuckDB ends a transaction itself after some errors and on an
+    interrupt, and a second error here would hide the first."""
+    with contextlib.suppress(duckdb.Error):
+        conn.execute("ROLLBACK")
 
 
 def next_gen(conn) -> int:
@@ -247,17 +269,21 @@ def recorded_mount(conn, path: bytes, include_pending: bool = True):
     return found
 
 
-def find_input(conn, candidates: set[bytes]) -> tuple[int, bytes] | None:
-    for input_id, path in conn.execute("SELECT id, path FROM inputs").fetchall():
-        if path in candidates:
-            return input_id, path
+def find_input(conn, candidates: Sequence[bytes]) -> tuple[int, bytes] | None:
+    """The first of `candidates` that is stored, with its id."""
+    stored = {p: i for i, p in conn.execute("SELECT id, path FROM inputs").fetchall()}
+    for path in candidates:
+        if path in stored:
+            return stored[path], path
     return None
 
 
-def find_scan(conn, candidates: set[bytes]) -> tuple[int, bytes] | None:
-    for scan_id, path in conn.execute("SELECT id, path FROM scans").fetchall():
-        if path in candidates:
-            return scan_id, path
+def find_scan(conn, candidates: Sequence[bytes]) -> tuple[int, bytes] | None:
+    """The first of `candidates` that is stored, with its id."""
+    stored = {p: i for i, p in conn.execute("SELECT id, path FROM scans").fetchall()}
+    for path in candidates:
+        if path in stored:
+            return stored[path], path
     return None
 
 
@@ -336,6 +362,53 @@ def prepare_stat_todo(conn, scan_id: int) -> tuple[int, int]:
     return left, total
 
 
+def redo_linked(conn, scan_id: int) -> int:
+    """Forget what pass 2 recorded about files with more than one name, so that a resumed
+    pass 2 examines them again. Each run of a scan numbers the disks anew, and the names of
+    one file must all carry the same number or they would count as separate files."""
+    n = conn.execute(
+        "SELECT count(*) FROM scan_stats WHERE scan = ? AND nlink > 1", [scan_id]
+    ).fetchone()[0]
+    if n:
+        conn.execute("DELETE FROM scan_stats WHERE scan = ? AND nlink > 1", [scan_id])
+    return n
+
+
+SCAN_LOSSES = """
+SELECT n.path, 'could be read last time and can''t be now: ' || n.error
+FROM scan_names n JOIN entries o ON o.path = n.path AND o.input = $input AND o.kind = 'd'
+WHERE n.scan = $scan AND n.kind = 'd' AND n.error IS NOT NULL AND o.error IS NULL
+UNION ALL
+SELECT n.path, 'held another disk last time and is empty now'
+FROM scan_names n JOIN scan_names pn ON pn.scan = n.scan AND pn.id = n.parent
+JOIN entries o ON o.path = n.path AND o.input = $input AND o.kind = 'd'
+JOIN entries po ON po.id = o.parent
+WHERE n.scan = $scan AND n.kind = 'd' AND n.error IS NULL
+  AND o.fs <> po.fs AND n.fs = pn.fs
+  AND EXISTS (SELECT 1 FROM entries c WHERE c.parent = o.id)
+  AND NOT EXISTS (SELECT 1 FROM scan_names c WHERE c.scan = n.scan AND c.parent = n.id)
+ORDER BY 1
+"""
+
+
+def scan_losses(conn, scan_id: int, path: bytes) -> list[tuple[bytes, str]]:
+    """What a finished scan could read less of than the input's last scan: (folder, why).
+    Replacing the input then would drop the entries and the hashes of everything below."""
+    row = conn.execute("SELECT id FROM inputs WHERE path = ?", [path]).fetchone()
+    if row is None:
+        return []
+    params = {"input": row[0], "scan": scan_id}
+    found = conn.execute(SCAN_LOSSES, params).fetchall()
+    had, has = conn.execute(
+        "SELECT (SELECT count(*) FROM entries WHERE input = $input AND kind = 'f'),"
+        " (SELECT count(*) FROM scan_stats WHERE scan = $scan AND kind = 'f')",
+        params,
+    ).fetchone()
+    if had and not has and not found:
+        found = [(path, f"had {had:,} files last time and has none now")]
+    return found
+
+
 def stat_todo_page(conn, after: int, limit: int) -> list[tuple[int, int, bytes]]:
     """The next `limit` items of `stat_todo`: (k, id, path)."""
     return conn.execute(
@@ -344,7 +417,8 @@ def stat_todo_page(conn, after: int, limit: int) -> list[tuple[int, int, bytes]]
 
 
 def drop_stat_todo(conn) -> None:
-    conn.execute("DROP TABLE IF EXISTS stat_todo")
+    with contextlib.suppress(duckdb.Error):
+        conn.execute("DROP TABLE IF EXISTS stat_todo")
 
 
 def save_checkpoint(conn, scan_id: int, stack: Sequence[tuple], at: str) -> None:
@@ -573,8 +647,42 @@ def remaining(conn, all_files: bool = False) -> int:
     )
 
 
+CHANGED_SINCE_SCAN = (
+    "changed since scan",
+    "file is shorter than when it was scanned",
+    "file is longer than when it was scanned",
+    "size changed while reading",
+)
+
+
 def hash_error_count(conn) -> int:
     return conn.execute("SELECT count(*) FROM inodes WHERE error IS NOT NULL").fetchone()[0]
+
+
+def changed_count(conn) -> int:
+    """Files `hash` found changed since the scan: they stay unhashed until a rescan."""
+    return conn.execute(
+        "SELECT count(*) FROM inodes WHERE list_contains(?, error)", [list(CHANGED_SINCE_SCAN)]
+    ).fetchone()[0]
+
+
+def retry_failed(conn, online: Sequence[int]) -> int:
+    """Clear the error of every file that failed in an earlier `hash` and has a path on a
+    connected input, so this run reads it again. Files that changed since the scan keep
+    theirs. Returns how many get another try. Opens no transaction."""
+    conn.execute("CREATE OR REPLACE TEMP TABLE online (input INTEGER)")
+    append(conn, "online", ("input",), [list(online)])
+    where = (
+        "error IS NOT NULL AND NOT list_contains($keep, error) AND EXISTS (SELECT 1 FROM entries e"
+        " JOIN online o ON o.input = e.input WHERE e.fs = inodes.fs AND e.ino = inodes.ino"
+        " AND e.kind = 'f')"
+    )
+    params = {"keep": list(CHANGED_SINCE_SCAN)}
+    n = conn.execute(f"SELECT count(*) FROM inodes WHERE {where}", params).fetchone()[0]
+    if n:
+        conn.execute(f"UPDATE inodes SET error = NULL WHERE {where}", params)
+    conn.execute("DROP TABLE online")
+    return n
 
 
 def prepare_hash_todo(conn, phase: str, online: Sequence[int],
@@ -808,32 +916,37 @@ def duplicate_candidates(conn, threshold: int) -> list[tuple]:
 
 
 FREED = """
-WITH RECURSIVE sub(grp, top, id) AS (
-    SELECT grp, top, top FROM copies
+WITH RECURSIVE sub(grp, id) AS (
+    SELECT grp, top FROM copies WHERE NOT keep
     UNION ALL
-    SELECT s.grp, s.top, e.id FROM sub s JOIN entries e ON e.parent = s.id AND e.kind = 'd'
+    SELECT s.grp, e.id FROM sub s JOIN entries e ON e.parent = s.id AND e.kind = 'd'
 ),
-files AS (
-    SELECT DISTINCT s.grp, s.top, e.fs, e.ino, e.alloc
+inside AS (  -- the files under each group's copies to delete, by inode
+    SELECT s.grp, e.fs, e.ino, any_value(e.alloc) AS alloc, count(*) AS links
     FROM sub s JOIN entries e ON e.parent = s.id AND e.kind = 'f' AND e.size > 0
+    GROUP BY s.grp, e.fs, e.ino
 ),
-per_copy AS (SELECT grp, top, sum(alloc) AS total FROM files GROUP BY grp, top),
-uni AS (
-    SELECT grp, sum(alloc) AS total FROM (SELECT DISTINCT grp, fs, ino, alloc FROM files)
-    GROUP BY grp
+everywhere AS (  -- every name those inodes have in the index
+    SELECT e.fs, e.ino, count(*) AS links FROM entries e
+    WHERE e.kind = 'f' AND EXISTS (SELECT 1 FROM inside i WHERE i.fs = e.fs AND i.ino = e.ino)
+    GROUP BY e.fs, e.ino
 )
-SELECT u.grp, u.total - max(p.total) FROM uni u JOIN per_copy p ON p.grp = u.grp
-GROUP BY u.grp, u.total
+SELECT i.grp, sum(i.alloc) FROM inside i
+JOIN everywhere t ON t.fs = i.fs AND t.ino = i.ino AND t.links = i.links
+GROUP BY i.grp
 """
 
 
 def freed_by_groups(conn, groups: list[list[int]]) -> dict[int, int]:
-    """Bytes freed by keeping one copy of each group (a list of directory ids): the distinct
-    inodes across the copies minus the largest copy, all groups in one recursive query."""
-    conn.execute("CREATE OR REPLACE TEMP TABLE copies (grp INTEGER, top BIGINT)")
+    """Bytes freed by deleting every copy of each group but its first (a list of directory
+    ids, the kept one first). A file's storage is freed only when every name it has in the
+    index is inside the copies to delete: one that is also hardlinked from the kept copy, or
+    from a folder outside the group (the next snapshot of an rsnapshot-style backup), stays."""
+    conn.execute("CREATE OR REPLACE TEMP TABLE copies (grp INTEGER, top BIGINT, keep BOOLEAN)")
     grp = [g for g, ids in enumerate(groups) for _ in ids]
     top = [i for ids in groups for i in ids]
-    append(conn, "copies", ("grp", "top"), [grp, top])
+    keep = [n == 0 for ids in groups for n in range(len(ids))]
+    append(conn, "copies", ("grp", "top", "keep"), [grp, top, keep])
     freed = {g: 0 for g in range(len(groups))}
     freed.update(dict(conn.execute(FREED).fetchall()))
     conn.execute("DROP TABLE copies")
@@ -978,22 +1091,27 @@ DIFF_LEVEL = """
 INSERT INTO diff_dirs
 SELECT p.id, COALESCE(sum(k.files), 0), COALESCE(sum(k.bytes), 0),
     COALESCE(sum(k.m_files), 0), COALESCE(sum(k.m_bytes), 0),
-    COALESCE(sum(k.p_files), 0), COALESCE(sum(k.p_bytes), 0)
+    COALESCE(sum(k.p_files), 0), COALESCE(sum(k.p_bytes), 0),
+    COALESCE(sum(k.unread), 0) + CASE WHEN p.bad THEN 1 ELSE 0 END
 FROM diff_a p
 LEFT JOIN (
     SELECT f.parent AS id, 1 AS files, f.size AS bytes,
         CASE WHEN f.state = 'm' THEN 1 ELSE 0 END AS m_files,
         CASE WHEN f.state = 'm' THEN f.size ELSE 0 END AS m_bytes,
         CASE WHEN f.state = 'p' THEN 1 ELSE 0 END AS p_files,
-        CASE WHEN f.state = 'p' THEN f.size ELSE 0 END AS p_bytes
+        CASE WHEN f.state = 'p' THEN f.size ELSE 0 END AS p_bytes,
+        CASE WHEN f.state = 'u' THEN 1 ELSE 0 END AS unread
     FROM diff_files f WHERE f.depth = $depth + 1
+    UNION ALL  -- an entry the scan couldn't even examine: nothing is known about it
+    SELECT x.parent, 0, 0, 0, 0, 0, 0, 1 FROM diff_a x
+    WHERE x.kind = 'x' AND x.depth = $depth + 1
     UNION ALL
-    SELECT c.parent, d.files, d.bytes, d.m_files, d.m_bytes, d.p_files, d.p_bytes
+    SELECT c.parent, d.files, d.bytes, d.m_files, d.m_bytes, d.p_files, d.p_bytes, d.unread
     FROM diff_a c JOIN diff_dirs d ON d.id = c.id
     WHERE c.kind = 'd' AND c.depth = $depth + 1
 ) k ON k.id = p.id
 WHERE p.kind = 'd' AND p.depth = $depth
-GROUP BY p.id
+GROUP BY p.id, p.bad
 """
 
 
@@ -1023,7 +1141,9 @@ def prepare_diff(conn, a: Sequence[tuple[bytes, int]], b: Sequence[tuple[bytes, 
 
       diff_files  every non-empty file of A: state p (in B), m (missing) or u (undecided: it
                   couldn't be read), and `rel`, its depth below its set folder
-      diff_dirs   every folder of A: files and bytes in all, missing (m_) and in B (p_)
+      diff_dirs   every folder of A: files and bytes in all, missing (m_) and in B (p_), and
+                  `unread`: the files, folders and other entries below it that couldn't be
+                  read, about which nothing can be said
     """
     conn.execute(
         "CREATE OR REPLACE TEMP TABLE diff_roots"
@@ -1038,6 +1158,8 @@ def prepare_diff(conn, a: Sequence[tuple[bytes, int]], b: Sequence[tuple[bytes, 
     conn.execute(
         "CREATE OR REPLACE TEMP TABLE diff_a AS"
         " SELECT e.id, e.parent, e.kind, e.depth, e.fs, e.ino, e.size,"
+        "  e.error IS NOT NULL AS bad, (SELECT r.path FROM diff_roots r WHERE r.side = 'a'"
+        "   AND (e.path = r.path OR (e.path >= r.lo AND e.path < r.hi))) AS root,"
         "  e.depth - (SELECT r.depth FROM diff_roots r WHERE r.side = 'a'"
         "   AND (e.path = r.path OR (e.path >= r.lo AND e.path < r.hi))) AS rel"
         f" FROM entries e WHERE {in_a}"
@@ -1074,7 +1196,7 @@ def prepare_diff(conn, a: Sequence[tuple[bytes, int]], b: Sequence[tuple[bytes, 
         )
     conn.execute(
         "CREATE OR REPLACE TEMP TABLE diff_dirs (id BIGINT, files BIGINT, bytes BIGINT,"
-        " m_files BIGINT, m_bytes BIGINT, p_files BIGINT, p_bytes BIGINT)"
+        " m_files BIGINT, m_bytes BIGINT, p_files BIGINT, p_bytes BIGINT, unread BIGINT)"
     )
     lo, hi = conn.execute("SELECT min(depth), max(depth) FROM diff_a WHERE kind = 'd'").fetchone()
     for depth in range(hi, lo - 1, -1):
@@ -1085,13 +1207,16 @@ def prepare_diff(conn, a: Sequence[tuple[bytes, int]], b: Sequence[tuple[bytes, 
 
 def diff_totals(conn) -> tuple[int, int, int, int, int, int, int, int]:
     """(files, bytes, missing files, missing bytes, files in B, their bytes, missing bytes
-    counting each content once, undecided files) of set A."""
+    counting each content once, unreadable files, folders and other entries) of set A."""
     files, size, missing, missing_bytes, there, there_bytes, undecided = conn.execute(
         "SELECT count(*), COALESCE(sum(size), 0), count(*) FILTER (state = 'm'),"
         " COALESCE(sum(size) FILTER (state = 'm'), 0), count(*) FILTER (state = 'p'),"
         " COALESCE(sum(size) FILTER (state = 'p'), 0), count(*) FILTER (state = 'u')"
         " FROM diff_files"
     ).fetchone()
+    undecided += conn.execute(
+        "SELECT count(*) FROM diff_a WHERE kind = 'x' OR (kind = 'd' AND bad)"
+    ).fetchone()[0]
     once = conn.execute(
         "SELECT COALESCE(sum(size), 0) FROM (SELECT any_value(size) AS size FROM diff_files"
         " WHERE state = 'm' GROUP BY COALESCE(hex(full_hash),"
@@ -1100,13 +1225,13 @@ def diff_totals(conn) -> tuple[int, int, int, int, int, int, int, int]:
     return files, size, missing, missing_bytes, there, there_bytes, once, undecided
 
 
-def diff_top_folders(conn) -> list[tuple[bytes, int, int, int, int]]:
-    """(path, files, bytes, missing files, missing bytes) of each set folder of A and of the
-    folders right inside it, by path."""
+def diff_top_folders(conn) -> list[tuple[bytes, int, int, int, int, int]]:
+    """(path, files, bytes, missing files, missing bytes, unreadable entries) of each set
+    folder of A, each followed by the folders right inside it."""
     return conn.execute(
-        "SELECT e.path, d.files, d.bytes, d.m_files, d.m_bytes"
+        "SELECT e.path, d.files, d.bytes, d.m_files, d.m_bytes, d.unread"
         " FROM diff_a a JOIN diff_dirs d ON d.id = a.id JOIN entries e ON e.id = a.id"
-        " WHERE a.kind = 'd' AND a.rel <= 1 ORDER BY e.path"
+        " WHERE a.kind = 'd' AND a.rel <= 1 ORDER BY a.root, a.rel, e.path"
     ).fetchall()
 
 
@@ -1164,11 +1289,13 @@ def diff_items_summary(conn, min_size: int) -> tuple[int, int, int]:
 
 
 def diff_undecided(conn, limit: int) -> list[tuple[bytes, str]]:
-    """(path, error) of some of A's files that couldn't be read."""
+    """(path, error) of some of what couldn't be read in A: files, folders, other entries."""
     return conn.execute(
-        "SELECT e.path, i.error FROM diff_files f JOIN entries e ON e.id = f.id"
-        " JOIN inodes i ON i.fs = f.fs AND i.ino = f.ino WHERE f.state = 'u'"
-        " ORDER BY e.path LIMIT ?",
+        "SELECT * FROM (SELECT e.path, i.error FROM diff_files f JOIN entries e ON e.id = f.id"
+        "  JOIN inodes i ON i.fs = f.fs AND i.ino = f.ino WHERE f.state = 'u'"
+        " UNION ALL SELECT e.path, COALESCE(e.error, 'could not be examined') FROM diff_a a"
+        "  JOIN entries e ON e.id = a.id WHERE a.kind = 'x' OR (a.kind = 'd' AND a.bad))"
+        " ORDER BY 1 LIMIT ?",
         [limit],
     ).fetchall()
 
@@ -1178,7 +1305,93 @@ def drop_diff(conn) -> None:
         conn.execute(f"DROP TABLE IF EXISTS {table}")
 
 
-# ---- graph --------------------------------------------------------------------------------
+# ---- collections: equal folders and subsets, counting every copy ---------------------------
+
+SET_TABLES = ("set_folders", "set_counts", "set_unread", "set_pairs")
+
+
+def dir_stats(conn, paths: Sequence[bytes]) -> dict[bytes, tuple[int, int, int]]:
+    """path -> (entry id, files, allocated bytes) of the scanned folders among `paths`."""
+    conn.execute("CREATE OR REPLACE TEMP TABLE set_wanted (path BLOB)")
+    append(conn, "set_wanted", ("path",), [list(paths)])
+    rows = conn.execute(
+        "SELECT e.path, e.id, d.files, d.alloc FROM set_wanted w JOIN entries e ON e.path = w.path"
+        " JOIN dirs d ON d.id = e.id WHERE e.kind = 'd'"
+    ).fetchall()
+    conn.execute("DROP TABLE set_wanted")
+    return {path: (entry_id, files, alloc) for path, entry_id, files, alloc in rows}
+
+
+def prepare_sets(conn) -> None:
+    conn.execute(
+        "CREATE OR REPLACE TEMP TABLE set_folders (id INTEGER, path BLOB, lo BLOB, hi BLOB)"
+    )
+    conn.execute("CREATE OR REPLACE TEMP TABLE set_counts (id INTEGER, h BLOB, n BIGINT)")
+    conn.execute("CREATE OR REPLACE TEMP TABLE set_unread (id INTEGER, n BIGINT)")
+
+
+def drop_sets(conn) -> None:
+    for table in SET_TABLES:
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+SET_COUNTS = """
+INSERT INTO set_counts
+SELECT f.id, i.full_hash, count(*) FROM set_folders f
+JOIN entries e ON e.path >= f.lo AND e.path < f.hi
+JOIN inodes i ON i.fs = e.fs AND i.ino = e.ino
+WHERE f.id >= ? AND e.kind = 'f' AND i.size > 0 GROUP BY f.id, i.full_hash
+"""
+
+SET_UNREAD = """
+INSERT INTO set_unread
+SELECT f.id, count(*) FROM set_folders f
+JOIN (SELECT path FROM entries WHERE kind = 'x' OR (kind = 'd' AND error IS NOT NULL)) e
+  ON e.path = f.path OR (e.path >= f.lo AND e.path < f.hi)
+WHERE f.id >= ? GROUP BY f.id
+"""
+
+SET_ALONE = """
+SELECT p.k, COALESCE(sum(greatest(x.n - COALESCE(y.n, 0), 0)), 0)
+    + COALESCE((SELECT u.n FROM set_unread u WHERE u.id = p.a), 0)
+FROM set_pairs p LEFT JOIN set_counts x ON x.id = p.a
+LEFT JOIN set_counts y ON y.id = p.b AND y.h = x.h
+GROUP BY p.k, p.a
+"""
+
+
+def set_relations(conn, pairs: Sequence[tuple[bytes, bytes]]) -> list[tuple[int, int]]:
+    """For each pair of folders (a, b), counting every copy: how many files of a have no
+    counterpart of their own in b, and how many of b have none in a. A file without a full
+    hash has none anywhere, and what couldn't be read counts against its folder. Folders
+    counted for an earlier call (since prepare_sets) aren't counted again."""
+    if not pairs:
+        return []
+    number = dict(conn.execute("SELECT path, id FROM set_folders").fetchall())
+    first = len(number)
+    new = sorted({f for pair in pairs for f in pair} - set(number))
+    number.update((f, first + n) for n, f in enumerate(new))
+    if new:
+        ranges = [_below(f) for f in new]
+        columns = [
+            [number[f] for f in new],
+            new,
+            [lo for lo, _ in ranges],
+            [hi for _, hi in ranges],
+        ]
+        append(conn, "set_folders", ("id", "path", "lo", "hi"), columns)
+        conn.execute(SET_COUNTS, [first])
+        conn.execute(SET_UNREAD, [first])
+    conn.execute("CREATE OR REPLACE TEMP TABLE set_pairs (k INTEGER, a INTEGER, b INTEGER)")
+    ks = list(range(2 * len(pairs)))
+    left = [number[pair[k]] for pair in pairs for k in (0, 1)]
+    right = [number[pair[1 - k]] for pair in pairs for k in (0, 1)]
+    append(conn, "set_pairs", ("k", "a", "b"), [ks, left, right])
+    alone = dict(conn.execute(SET_ALONE).fetchall())
+    return [(alone[2 * n], alone[2 * n + 1]) for n in range(len(pairs))]
+
+
+# ---- the HTML report ---------------------------------------------------------------------
 
 
 def input_roots(conn) -> list[bytes]:

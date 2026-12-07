@@ -1,7 +1,14 @@
 import os
 import shutil
+import signal
+import subprocess
+import sys
+import time
 
-from conftest import make_project
+import pytest
+
+from conftest import make_project, write
+from dup.cli import main
 
 
 def test_end_to_end_text_report(tmp_path, pipeline, capsys):
@@ -12,9 +19,10 @@ def test_end_to_end_text_report(tmp_path, pipeline, capsys):
     capsys.readouterr()
     assert pipeline.run("report", "--min-size", "0") == 0
     out = capsys.readouterr().out
-    assert "1. frees" in out and "2 copies" in out
-    assert str(base / "photos") in out and str(base / "backup" / "photos-2021") in out
-    assert "renamed copies count as duplicates" in out
+    assert f"1. {base / 'photos'} " in out
+    assert "is equal to 1 folder. Deleting it frees" in out
+    assert str(base / "backup" / "photos-2021") in out
+    assert "Names and layout are ignored" in out
 
 
 def test_csv_report_has_one_row_per_copy(tmp_path, pipeline, capsys):
@@ -25,8 +33,8 @@ def test_csv_report_has_one_row_per_copy(tmp_path, pipeline, capsys):
     capsys.readouterr()
     assert pipeline.run("report", "--format", "csv", "--min-size", "0") == 0
     lines = capsys.readouterr().out.strip().splitlines()
-    assert lines[0] == "rank,copies,files,bytes,alloc,freed,path"
-    assert len(lines) == 3
+    assert lines[0] == "rank,relation,files,alloc,lacks,freed,path"
+    assert [line.split(",")[1] for line in lines[1:]] == ["keep", "equal"]
 
 
 def test_non_utf8_path_is_shown_escaped(tmp_path, pipeline, capsys):
@@ -74,3 +82,41 @@ def test_ctrl_c_inside_a_database_query_is_reported_as_an_interrupt(tmp_path, mo
     monkeypatch.setattr(cli.scan, "scan", interrupted)
     assert cli.main(["scan", str(tree), "--db", str(tmp_path / "i.duckdb")]) == 130
     assert "scan interrupted" in capsys.readouterr().err
+
+
+def test_scan_all_without_an_index_creates_nothing(tmp_path, capsys):
+    db = tmp_path / "nowhere.duckdb"
+    assert main(["scan", "--all", "--db", str(db)]) == 2
+    assert "no index at" in capsys.readouterr().err and not db.exists()
+
+
+def test_scan_all_with_nothing_connected_says_so(tmp_path, pipeline, capsys):
+    tree = tmp_path / "tree"
+    write(tree / "a", b"x" * 10)
+    assert pipeline.run("scan", str(tree), "--progress", "0") == 0
+    shutil.rmtree(tree)
+    capsys.readouterr()
+    assert pipeline.run("scan", "--all", "--progress", "0") == 0
+    assert "nothing to scan" in capsys.readouterr().err
+
+
+def test_zero_cores_is_refused(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        main(["hash", "-j", "0", "--db", str(tmp_path / "x.duckdb")])
+    assert "at least 1 core" in capsys.readouterr().err
+
+
+def test_a_plain_kill_stops_dup_like_ctrl_c(tmp_path):
+    """SIGTERM must reach the same clean-up as Ctrl-C, or the workers are left running."""
+    code = (
+        "import time, dup.cli as c; c.main = lambda: time.sleep(60);"
+        " print('up', flush=True); c.run()"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    assert proc.stdout.readline().strip() == "up"
+    time.sleep(0.5)
+    proc.send_signal(signal.SIGTERM)
+    _, err = proc.communicate(timeout=20)
+    assert proc.returncode == 130 and "interrupted" in err

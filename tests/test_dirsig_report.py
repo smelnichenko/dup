@@ -159,3 +159,17 @@ def test_hashing_more_files_outdates_the_signatures(tmp_path, pipeline, capsys):
     assert group_paths(rep, base) == [["one", "two"]]
     assert pipeline.run("status") == 0
     assert "dirsig:   up to date" in capsys.readouterr().out
+
+
+def test_a_copy_that_is_also_hardlinked_from_outside_frees_nothing(tmp_path, pipeline, capsys):
+    """`snap.2` is a hardlink snapshot of `snap.1` with one more file, so it is in no group,
+    but every file of `snap.1` is still linked from it. Deleting `snap.1` frees no data."""
+    base = tmp_path / "pool"
+    make_project(base / "a")
+    shutil.copytree(base / "a", base / "snap.1")
+    shutil.copytree(base / "snap.1", base / "snap.2", copy_function=os.link)
+    write(base / "snap.2" / "new.txt", b"only in the second snapshot")
+    pipeline.all(str(base))
+    rep = pipeline.report(capsys)
+    # nothing is listed as freeing space: the whole trees, and their sub-folders the same way
+    assert rep["groups"] == [] and rep["hardlinked_groups"] >= 1

@@ -6,8 +6,8 @@ __pycache__/
 .scratch/
 build/
 dist/
-# The index and the graph page hold the paths of everything that was scanned: never commit them.
+# The index and the HTML report hold the paths of everything that was scanned: never commit them.
 *.duckdb
 *.duckdb.wal
 *.duckdb.tmp/
-dup-graph.html
+dup-report.html

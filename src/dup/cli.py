@@ -1,7 +1,12 @@
-"""Command line: dup scan | forget | hash | dirsig | report | similar | graph | status."""
+"""Command line: dup scan | forget | hash | dirsig | report | similar | diff | common | status."""
 
 import argparse
+import contextlib
+import io
+import multiprocessing
 import os
+import shutil
+import signal
 import sys
 import traceback
 
@@ -12,7 +17,6 @@ from dup import (
     __version__,
     diff,
     dirsig,
-    graph,
     hashing,
     inputs,
     report,
@@ -25,7 +29,19 @@ from dup.util import fmt_bytes, log, parse_size, show_path
 
 
 def _connect(args, create: bool = False):
-    return store.connect(args.db, create=create, cores=args.cores, memory=args.memory)
+    conn = store.connect(args.db, create=create, cores=args.cores, memory=args.memory)
+    args.opened = True
+    return conn
+
+
+def _cores(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("at least 1 core is needed")
+    return value
 
 
 def _size(text: str) -> int:
@@ -41,6 +57,14 @@ def _rescan_all(conn, given: set[bytes], disks: Disks) -> list[inputs.Input]:
     found = []
     for path in sorted(store.known_paths(conn)):
         if path in given:
+            continue
+        real = inputs.moved(path)
+        if real is not None:
+            log(
+                f"skipping {show_path(path)}: it is now a link to {show_path(real)}. If the"
+                f" files were moved there, run `dup forget {show_path(path)}` and scan the"
+                " folder they are in now"
+            )
             continue
         try:
             inp = inputs.plain(path, disks)
@@ -62,11 +86,14 @@ def cmd_scan(args) -> None:
     disks = Disks()
     new = inputs.resolve(args.folders, disks)
     scan.check_output(None, args.db, "database", new)
-    conn = _connect(args, create=True)
+    conn = _connect(args, create=bool(args.folders))
     try:
         scan.check_output(conn, args.db, "database", new)
         if args.all:
             new += _rescan_all(conn, {i.path for i in new}, disks)
+        if not new:
+            log("nothing to scan: the index has no input whose disk is connected")
+            return
         results = scan.scan(
             conn,
             new,
@@ -74,6 +101,7 @@ def cmd_scan(args) -> None:
             progress=args.progress,
             cores=args.cores,
             restart=args.restart,
+            accept_missing=args.accept_missing,
             checkpoint=args.checkpoint,
         )
     finally:
@@ -136,13 +164,33 @@ def cmd_dirsig(args) -> None:
 
 
 def cmd_report(args) -> None:
+    target = args.output or ("dup-report.html" if args.format == "html" else None)
     conn = _connect(args)
     try:
-        rep = report.build(conn, min_size=args.min_size, limit=args.limit)
+        if target:
+            scan.check_output(conn, target, "report file")
+        rep = report.build(conn, min_size=args.min_size, limit=args.limit, progress=args.progress)
+        if args.format == "html":
+            listed = report.areas(conn, rep)
     finally:
         conn.close()
-    {"text": report.write_text, "json": report.write_json, "csv": report.write_csv}[args.format](
-        rep
+    if args.format == "html":
+        text = report.render_html(rep, listed)
+    else:
+        buffer = io.StringIO(newline="")
+        {"text": report.write_text, "json": report.write_json, "csv": report.write_csv}[
+            args.format
+        ](rep, buffer)
+        text = buffer.getvalue()
+    if not target:
+        sys.stdout.write(text)
+        return
+    with open(target, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    store.fix_owner(target, suffixes=("",))
+    log(
+        f"wrote {target}: {len(rep.collections):,} folders to keep,"
+        f" {fmt_bytes(rep.total_freed)} could be freed"
     )
 
 
@@ -192,21 +240,6 @@ def cmd_diff(args) -> None:
     {"text": diff.write_text, "json": diff.write_json, "csv": diff.write_csv}[args.format](rep)
 
 
-def cmd_graph(args) -> None:
-    conn = _connect(args)
-    try:
-        scan.check_output(conn, args.output, "graph file")
-        data = graph.build_data(conn, min_size=args.min_size, max_groups=args.max_groups)
-    finally:
-        conn.close()
-    graph.write_html(data, args.output)
-    store.fix_owner(args.output, suffixes=("",))
-    log(
-        f"wrote {args.output}: {data['total_groups']:,} groups, "
-        f"{fmt_bytes(data['total_freed'])} could be freed"
-    )
-
-
 def cmd_status(args) -> None:
     conn = _connect(args)
     try:
@@ -238,7 +271,12 @@ def cmd_status(args) -> None:
                 " resumes it"
             )
         sc = store.scope_summary(conn)
-        if not store.scope_is_fresh(conn):
+        if not store.scope_is_fresh(conn) and store.remaining(conn, all_files=True) == 0:
+            print(
+                f"hashing:  complete for every file whose size is shared;"
+                f" {store.hash_error_count(conn):,} unreadable"
+            )
+        elif not store.scope_is_fresh(conn):
             print(
                 f"hashing:  not started for this scan; {sc.shared:,} files share a size with"
                 " another, and `dup hash` first works out which of them are in folders"
@@ -255,6 +293,12 @@ def cmd_status(args) -> None:
             else:
                 print(
                     f"hashing:  complete for {scope}; {store.hash_error_count(conn):,} unreadable"
+                )
+            changed = store.changed_count(conn)
+            if changed:
+                print(
+                    f"          {changed:,} files changed after the scan and aren't hashed:"
+                    " scan again, then hash"
                 )
             if sc.unhashed:
                 print(
@@ -277,15 +321,17 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "-j",
         "--cores",
-        type=int,
+        type=_cores,
         default=store.DEFAULT_CORES,
-        help=f"worker processes and database threads to use (default {store.DEFAULT_CORES})",
+        help="worker processes and database threads to use (default: half of this machine's"
+        f" cores, {store.DEFAULT_CORES} here)",
     )
     common.add_argument(
         "--memory",
         default=store.DEFAULT_MEMORY,
-        help=f"memory limit for the database, e.g. 4GB (default {store.DEFAULT_MEMORY});"
-        " beyond it, work spills to files next to the index",
+        help="memory limit for the database, a size such as 8GB or a share such as 25%%"
+        " (default: 50%% of this machine's memory); beyond it, work spills to files next to"
+        " the index",
     )
     progress = argparse.ArgumentParser(add_help=False)
     progress.add_argument(
@@ -309,8 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="add folders to the index, or rescan them",
         description="Record the metadata of every entry under each FOLDER. Each folder becomes"
         " an input of the index, or replaces the input already there with the same path; other"
-        " inputs are kept, whether their disks are connected or not. A folder inside a ZFS"
-        " snapshot (.zfs/snapshot/NAME/...) works too.",
+        " inputs are kept, whether their disks are connected or not.",
     )
     p.add_argument("folders", nargs="*", metavar="FOLDER")
     p.add_argument(
@@ -330,6 +375,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--all", action="store_true", help="also rescan every input already in the index"
         " (inputs whose disk isn't connected are skipped)",
     )  # fmt: skip
+    p.add_argument(
+        "--accept-missing",
+        action="store_true",
+        help="replace an input even when this scan could read less of it than the last one"
+        " (a folder now unreadable, a disk no longer mounted inside it); their files and"
+        " hashes leave the index",
+    )
     p.set_defaults(func=cmd_scan)
 
     p = sub.add_parser(
@@ -369,7 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="run even if hashing isn't finished")
     p.set_defaults(func=cmd_dirsig)
 
-    p = sub.add_parser("report", parents=[common], help="list duplicate trees")
+    p = sub.add_parser("report", parents=[common, progress], help="list duplicate trees")
     p.add_argument(
         "--min-size",
         type=_size,
@@ -378,7 +430,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="hide groups that free less than this (default 100M; K/M/G/T are binary)",
     )
     p.add_argument("--limit", type=int, help="show at most this many groups")
-    p.add_argument("--format", choices=["text", "json", "csv"], default="text")
+    p.add_argument(
+        "--format",
+        choices=["text", "json", "csv", "html"],
+        default="text",
+        help="html writes a page that also shows where the duplicates are (default: text)",
+    )
+    p.add_argument(
+        "-o",
+        "--output",
+        metavar="FILE",
+        help="write the report to this file (default: the screen; ./dup-report.html for html)",
+    )
     p.set_defaults(func=cmd_report)
 
     p = sub.add_parser(
@@ -468,34 +531,6 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--format", choices=["text", "json", "csv"], default="text")
         p.set_defaults(func=cmd_diff, show=show)
 
-    p = sub.add_parser(
-        "graph",
-        parents=[common],
-        help="write an HTML map of which areas share duplicates",
-        description="Write a self-contained HTML page: the folders at depth 1-3 as circles"
-        " sized by their data, linked by the duplicate data they share. Open it in any browser.",
-    )
-    p.add_argument(
-        "-o",
-        "--output",
-        default="dup-graph.html",
-        help="where to write it (default: ./dup-graph.html)",
-    )
-    p.add_argument(
-        "--min-size",
-        type=_size,
-        default=parse_size("100M"),
-        metavar="SIZE",
-        help="leave out groups that free less than this (default 100M)",
-    )
-    p.add_argument(
-        "--max-groups",
-        type=int,
-        default=500,
-        help="include at most this many groups, largest first (default 500)",
-    )
-    p.set_defaults(func=cmd_graph)
-
     p = sub.add_parser("status", parents=[common], help="show what has been done so far")
     p.set_defaults(func=cmd_status)
     return parser
@@ -525,14 +560,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"dup: {message}", file=sys.stderr)
         return 130
     finally:
-        store.fix_owner(args.db)
+        if getattr(args, "opened", False):
+            store.fix_owner(args.db)
     return 0
+
+
+def _stop(signum, frame) -> None:
+    raise KeyboardInterrupt
 
 
 def run() -> None:
     """The `dup` command: main(), then os._exit. A normal interpreter exit waits for worker
     processes, and one stuck in a filesystem call in the kernel can't be ended by any signal,
     so every exit path leaves this way. Each command closes the index before returning."""
+    os.environ.setdefault("PYTHONSAFEPATH", "1")
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _stop)
     try:
         code = main()
     except SystemExit as e:  # argparse: --help, bad arguments
@@ -543,6 +587,10 @@ def run() -> None:
     except BaseException:
         traceback.print_exc()
         code = 1
-    sys.stdout.flush()
-    sys.stderr.flush()
+    with contextlib.suppress(Exception):
+        sys.stdout.flush()
+        sys.stderr.flush()
+    helper_dir = getattr(multiprocessing.current_process(), "_config", {}).get("tempdir")
+    if helper_dir:
+        shutil.rmtree(helper_dir, ignore_errors=True)
     os._exit(code)
