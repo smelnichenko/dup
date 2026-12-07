@@ -4,7 +4,7 @@ dup finds whole folders that exist more than once: repeated backups, machine dum
 
 It answers four questions:
 
-- **Which folders can go?** `dup report` lists every folder whose files all have a copy in another folder, biggest first, in two tables: folders identical to another, and folders contained in a bigger one.
+- **Which folders can go?** `dup report` lists every folder whose files all have a copy in another folder, biggest first, in three tables: folders identical to another, folders contained in a bigger one, and folders that a few named files keep from being contained.
 - **Which folders are mostly inside another one?** `dup similar` lists them, for example "95% of backup-2019 is also in backup-2021".
 - **The same as a page:** `dup report --format html` writes the report as one static page.
 - **What is missing from a copy, and what is on both?** `dup diff` lists what some folders have that others lack, for example which folders of an archive aren't on a backup disk. `dup common` lists what both have.
@@ -27,6 +27,15 @@ The report looks like this:
 └──────────────────────┴─────────┴────────────────┘
 
 3 folders; deleting all of them frees 53.0 GiB.
+
+┌─────────────────┬──────────┬───────────────────────┬─────────────────────┐
+│ Delete          │     Size │ Almost contained in   │ Except              │
+├─────────────────┼──────────┼───────────────────────┼─────────────────────┤
+│ old-disk/photos │ 39.8 GiB │ photos                │ 1 file (128.0 KiB): │
+│                 │          │                       │ 2019/IMG_0412.JPG   │
+└─────────────────┴──────────┴───────────────────────┴─────────────────────┘
+
+1 more folder can go except the files named, which have no copy in the other folder; that frees about 39.8 GiB more.
 ```
 
 ## Install
@@ -71,6 +80,7 @@ dup forget /mnt/old-disk         # drop a folder from the index
 - **Only possible duplicates are read.** A folder whose sizes don't match any other folder's can't be a duplicate, so its files are never hashed. `hash --all` hashes every file whose size occurs more than once, which makes `similar` more accurate and is what `diff` needs. `hash --everything` reads every file, for when the copy to compare with is on a disk you will scan later.
 - **Matches are exact.** Files are compared by a full BLAKE2b hash, never by name, date or sampling.
 - **Every copy counts.** A folder is contained in another when the other holds at least as many files of every content, and identical when that holds both ways. Finding contained folders needs `hash --all`. Nothing listed for removal is inside or around a folder that holds its content, so removing all of it leaves those folders as they are.
+- **Almost contained** means everything in the folder except the named files has its own copy in the other folder. A folder is listed that way when at most 10 files, under 1% of its size, stand in the way. Deleting it loses those files and nothing else.
 - **Small folders are counted, not listed.** A folder is a row of the report only if it is at least `--min-size` itself (100 MiB by default); the report says how many smaller ones could go as well.
 - **Attached disks should be mounted read-only or `noatime`.** dup opens files without updating their access time where the system allows it, but reading a symlink can't avoid it.
 - **A rescan keeps the hashes of unchanged files:** those at the same path with the same size and modification time. A file that was moved or renamed is read again.

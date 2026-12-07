@@ -20,8 +20,12 @@ def collections(pipeline, min_size=0):
         conn.close()
 
 
+def rel(path, base):
+    return os.path.relpath(os.fsdecode(path), base)
+
+
 def names(base, members):
-    return sorted(os.path.relpath(os.fsdecode(m.path), base) for m in members)
+    return sorted(rel(m.path, base) for m in members)
 
 
 def content(folder):
@@ -218,3 +222,72 @@ def test_a_folder_under_the_size_limit_is_counted_not_listed(tmp_path, pipeline,
     assert pipeline.run("report", "--min-size", "300K") == 0
     out = capsys.readouterr().out
     assert "12 more folders could go but are under 300.0 KiB each" in out and "small" not in out
+
+
+def almost_pool(base):
+    """`main` and `copy` are identical. `near` is `main` less one file, with one small file
+    of its own."""
+    for n, name in enumerate(("s1", "s2", "s3")):
+        make_project(base / "main" / name, seed=10 * n)
+    shutil.copytree(base / "main", base / "copy")
+    shutil.copytree(base / "main", base / "near")
+    os.remove(base / "near" / "s1" / "readme.txt")
+    write(base / "near" / "s2" / "only here.txt", blob(99, 900))
+
+
+def test_a_folder_that_one_file_keeps_from_being_contained_is_almost(tmp_path, pipeline, capsys):
+    base = tmp_path / "pool"
+    almost_pool(base)
+    pipeline.all(str(base), hash_all=True)
+    rep = collections(pipeline)
+    (n,) = rep.almost
+    assert rel(n.path, base) == "near" and rel(n.inside, base) in ("main", "copy")
+    assert n.strays == 1 and n.stray_bytes == 900
+    assert [rel(path, base) for path, _ in n.names] == ["near/s2/only here.txt"]
+
+    whole, part = content(os.fsdecode(n.inside)), content(os.fsdecode(n.path))
+    assert sum((part - whole).values()) == n.strays
+
+    kept = {r.also_in for r in rep.rows} | {n.inside}
+    gone = {r.path for r in rep.rows} | {n.path}
+    for g in gone:
+        assert g not in kept
+        assert not any(g.startswith(k + b"/") or k.startswith(g + b"/") for k in kept)
+
+    listed = sum(r.alloc for r in rep.rows if r.path.startswith(n.path + b"/"))
+    assert n.extra == n.alloc - listed == rep.almost_extra
+
+    capsys.readouterr()
+    assert pipeline.run("report", "--min-size", "0") == 0
+    out = capsys.readouterr().out
+    header = [line for line in out.splitlines() if "Almost contained in" in line]
+    assert [cell.strip() for cell in header[0].split("│")[1:5]] == list(report.ALMOST)
+    assert "1 file (900 B):" in out and os.path.join("s2", "only here.txt") in out
+    assert "1 more folder can go except the files named" in out
+
+
+def test_too_many_or_too_big_files_in_the_way_is_not_almost(tmp_path, pipeline):
+    """`near` now has 200 KB of its own, far more than 1% of it. Its sub-folder with the one
+    small stray file still qualifies by itself."""
+    base = tmp_path / "pool"
+    almost_pool(base)
+    write(base / "near" / "s1" / "big of its own.bin", blob(98, 200_000))
+    pipeline.all(str(base), hash_all=True)
+    assert [rel(n.path, base) for n in collections(pipeline).almost] == ["near/s2"]
+
+
+def test_the_page_and_the_csv_list_almost_rows(tmp_path, pipeline, capsys):
+    base = tmp_path / "pool"
+    almost_pool(base)
+    pipeline.all(str(base), hash_all=True)
+    conn = pipeline.conn()
+    try:
+        page = report.render_html(report.build(conn, min_size=0))
+    finally:
+        conn.close()
+    assert "<th>Almost contained in</th><th>Except</th>" in page and "only here.txt" in page
+    capsys.readouterr()
+    assert pipeline.run("report", "--format", "csv", "--min-size", "0") == 0
+    rows = [line.split(",") for line in capsys.readouterr().out.strip().splitlines()]
+    assert [row[3] for row in rows[1:]].count("almost") == 1
+    assert next(row for row in rows if row[3] == "almost")[-1] == "1"

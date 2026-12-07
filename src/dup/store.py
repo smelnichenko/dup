@@ -1335,23 +1335,25 @@ def drop_diff(conn) -> None:
 SET_TABLES = ("set_folders", "set_counts", "set_unread", "set_pairs")
 
 
-def dir_stats(conn, paths: Sequence[bytes]) -> dict[bytes, tuple[int, int, int]]:
-    """path -> (entry id, files, allocated bytes) of the scanned folders among `paths`."""
+def dir_stats(conn, paths: Sequence[bytes]) -> dict[bytes, tuple[int, int, int, int]]:
+    """path -> (entry id, files, allocated bytes, bytes) of the scanned folders among `paths`."""
     conn.execute("CREATE OR REPLACE TEMP TABLE set_wanted (path BLOB)")
     append(conn, "set_wanted", ("path",), [list(paths)])
     rows = conn.execute(
-        "SELECT e.path, e.id, d.files, d.alloc FROM set_wanted w JOIN entries e ON e.path = w.path"
-        " JOIN dirs d ON d.id = e.id WHERE e.kind = 'd'"
+        "SELECT e.path, e.id, d.files, d.alloc, d.bytes FROM set_wanted w"
+        " JOIN entries e ON e.path = w.path JOIN dirs d ON d.id = e.id WHERE e.kind = 'd'"
     ).fetchall()
     conn.execute("DROP TABLE set_wanted")
-    return {path: (entry_id, files, alloc) for path, entry_id, files, alloc in rows}
+    return {path: tuple(rest) for path, *rest in rows}
 
 
 def prepare_sets(conn) -> None:
     conn.execute(
         "CREATE OR REPLACE TEMP TABLE set_folders (id INTEGER, path BLOB, lo BLOB, hi BLOB)"
     )
-    conn.execute("CREATE OR REPLACE TEMP TABLE set_counts (id INTEGER, h BLOB, n BIGINT)")
+    conn.execute(
+        "CREATE OR REPLACE TEMP TABLE set_counts (id INTEGER, h BLOB, n BIGINT, size BIGINT)"
+    )
     conn.execute("CREATE OR REPLACE TEMP TABLE set_unread (id INTEGER, n BIGINT)")
 
 
@@ -1362,7 +1364,7 @@ def drop_sets(conn) -> None:
 
 SET_COUNTS = """
 INSERT INTO set_counts
-SELECT f.id, i.full_hash, count(*) FROM set_folders f
+SELECT f.id, i.full_hash, count(*), sum(i.size) FROM set_folders f
 JOIN entries e ON e.path >= f.lo AND e.path < f.hi
 JOIN inodes i ON i.fs = e.fs AND i.ino = e.ino
 WHERE f.id >= ? AND e.kind = 'f' AND i.size > 0 GROUP BY f.id, i.full_hash
@@ -1377,33 +1379,25 @@ WHERE f.id >= ? GROUP BY f.id
 """
 
 SET_ALONE = """
-SELECT p.k, COALESCE(sum(greatest(x.n - COALESCE(y.n, 0), 0)), 0)
-    + COALESCE((SELECT u.n FROM set_unread u WHERE u.id = p.a), 0)
+SELECT p.k, COALESCE(sum(greatest(x.n - COALESCE(y.n, 0), 0)), 0),
+    COALESCE(sum(greatest(x.n - COALESCE(y.n, 0), 0) * (x.size // x.n)), 0),
+    COALESCE((SELECT u.n FROM set_unread u WHERE u.id = p.a), 0)
 FROM set_pairs p LEFT JOIN set_counts x ON x.id = p.a
 LEFT JOIN set_counts y ON y.id = p.b AND y.h = x.h
 GROUP BY p.k, p.a
 """
 
 
-def set_relations(conn, pairs: Sequence[tuple[bytes, bytes]]) -> list[tuple[int, int]]:
-    """For each pair of folders (a, b), counting every copy: how many files of a have no
-    counterpart of their own in b, and how many of b have none in a. A file without a full
-    hash has none anywhere, and what couldn't be read counts against its folder. Folders
-    counted for an earlier call (since prepare_sets) aren't counted again."""
-    if not pairs:
-        return []
+def _set_pairs(conn, pairs: Sequence[tuple[bytes, bytes]]) -> None:
+    """Fill set_pairs with both directions of each pair (k = 2n and 2n + 1), counting the
+    files of folders not counted since prepare_sets."""
     number = dict(conn.execute("SELECT path, id FROM set_folders").fetchall())
     first = len(number)
     new = sorted({f for pair in pairs for f in pair} - set(number))
     number.update((f, first + n) for n, f in enumerate(new))
     if new:
         ranges = [_below(f) for f in new]
-        columns = [
-            [number[f] for f in new],
-            new,
-            [lo for lo, _ in ranges],
-            [hi for _, hi in ranges],
-        ]
+        columns = [[number[f] for f in new], new, [r[0] for r in ranges], [r[1] for r in ranges]]
         append(conn, "set_folders", ("id", "path", "lo", "hi"), columns)
         conn.execute(SET_COUNTS, [first])
         conn.execute(SET_UNREAD, [first])
@@ -1412,5 +1406,45 @@ def set_relations(conn, pairs: Sequence[tuple[bytes, bytes]]) -> list[tuple[int,
     left = [number[pair[k]] for pair in pairs for k in (0, 1)]
     right = [number[pair[1 - k]] for pair in pairs for k in (0, 1)]
     append(conn, "set_pairs", ("k", "a", "b"), [ks, left, right])
-    alone = dict(conn.execute(SET_ALONE).fetchall())
-    return [(alone[2 * n], alone[2 * n + 1]) for n in range(len(pairs))]
+
+
+def set_relations(conn, pairs: Sequence[tuple[bytes, bytes]]) -> list[tuple]:
+    """For each pair of folders (a, b), counting every copy: (files of a without a counterpart
+    of their own in b, their bytes, entries of a that couldn't be read), then the same three
+    for b against a. A file without a full hash has no counterpart anywhere."""
+    if not pairs:
+        return []
+    _set_pairs(conn, pairs)
+    alone = {k: rest for k, *rest in conn.execute(SET_ALONE).fetchall()}
+    return [(*alone[2 * n], *alone[2 * n + 1]) for n in range(len(pairs))]
+
+
+SET_STRAYS = """
+WITH stray AS (
+    SELECT p.k, p.a, x.h, x.n - COALESCE(y.n, 0) AS extra
+    FROM set_pairs p JOIN set_counts x ON x.id = p.a
+    LEFT JOIN set_counts y ON y.id = p.b AND y.h = x.h
+    WHERE p.k % 2 = 0 AND x.n > COALESCE(y.n, 0)
+),
+named AS (
+    SELECT s.k, e.path, i.size, s.extra,
+        row_number() OVER (PARTITION BY s.k, s.h ORDER BY e.path DESC) AS nth
+    FROM stray s JOIN set_folders f ON f.id = s.a
+    JOIN inodes i ON i.full_hash IS NOT DISTINCT FROM s.h AND i.size > 0
+    JOIN entries e ON e.fs = i.fs AND e.ino = i.ino AND e.kind = 'f'
+        AND e.path >= f.lo AND e.path < f.hi
+)
+SELECT k // 2, path, size FROM named WHERE nth <= extra ORDER BY 1, size DESC, path
+"""
+
+
+def set_strays(conn, pairs: Sequence[tuple[bytes, bytes]]) -> list[list[tuple[bytes, int]]]:
+    """For each pair (a, b): the files of a that have no counterpart of their own in b, as
+    (path, size), biggest first."""
+    if not pairs:
+        return []
+    _set_pairs(conn, pairs)
+    found: list[list[tuple[bytes, int]]] = [[] for _ in pairs]
+    for n, path, size in conn.execute(SET_STRAYS).fetchall():
+        found[n].append((path, size))
+    return found

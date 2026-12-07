@@ -148,18 +148,20 @@ def _measure(conn, min_size: int, k: int, progress: float):
 
 
 def contained(
-    conn, *, min_size: int, k: int = K, progress: float = 15.0
+    conn, *, min_size: int, min_share: float = 1.0, k: int = K, progress: float = 15.0
 ) -> list[tuple[bytes, bytes, bool]]:
-    """Candidate subsets for `report`: (a, b, same signature) where every sampled content of
-    the big folder a also has a copy in the big folder b, neither is inside the other, and no
-    folder inside b holds them all as well. A sample can only propose: it says nothing about
-    the files it left out, nor about how many copies each side has. `report` counts those."""
+    """Candidate subsets for `report`: (a, b, same signature) where at least `min_share` of
+    the sampled content of the big folder a also has a copy in the big folder b, neither is
+    inside the other, and no folder inside b holds as much of it. A sample can only propose:
+    it says nothing about the files it left out, nor about how many copies each side has.
+    `report` counts those."""
     info, chain, scores, _ = _measure(conn, min_size, k, progress)
     pairs: list[tuple[bytes, bytes, bool]] = []
     for a, row in scores.items():
-        full = [b for b, (s, _, _) in row.items() if s >= 1.0 - 1e-9 and a not in chain[b]]
-        for b in full:
-            if not any(b2 != b and b in chain[b2] for b2 in full):
+        held = {b: s for b, (s, _, _) in row.items() if s >= min_share - 1e-9 and a not in chain[b]}
+        for b, s in held.items():
+            inner = (s2 for b2, s2 in held.items() if b2 != b and b in chain[b2])
+            if not any(s2 >= s - 1e-9 for s2 in inner):
                 pairs.append((info[a][0], info[b][0], info[a][2] == info[b][2]))
     return sorted(pairs)
 

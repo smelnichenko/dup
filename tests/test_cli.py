@@ -25,7 +25,7 @@ def test_end_to_end_text_report(tmp_path, pipeline, capsys):
     header = next(line for line in out.splitlines() if "Delete" in line)
     assert [cell.strip() for cell in header.split("│")[1:4]] == ["Delete", "Size", "Identical to"]
     assert "Contained in" not in out
-    assert "1 folders; deleting all of them frees" in out
+    assert "1 folder; deleting it frees" in out
 
 
 def test_csv_report_has_one_row_per_copy(tmp_path, pipeline, capsys):
@@ -36,7 +36,7 @@ def test_csv_report_has_one_row_per_copy(tmp_path, pipeline, capsys):
     capsys.readouterr()
     assert pipeline.run("report", "--format", "csv", "--min-size", "0") == 0
     lines = capsys.readouterr().out.strip().splitlines()
-    assert lines[0] == "alloc,delete,also_in,relation,files,other_files"
+    assert lines[0] == "alloc,delete,also_in,relation,files,other_files,except"
     (row,) = lines[1:]
     assert row.split(",")[1:4] == [str(base / "b"), str(base / "a"), "identical"]
 

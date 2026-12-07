@@ -8,6 +8,9 @@ Folders with the same signature are equal already. Subsets are proposed by `simi
 from samples and then decided by counting every file (`store.set_relations`). Each folder to
 delete is given to one folder to keep, such that no folder to delete is inside, around or the
 same as a folder to keep: deleting everything listed leaves every kept folder as it is.
+
+A folder that a few files keep from being a subset is "almost" one: everything in it but those
+files can go. It is chosen under the same rule, after the others.
 """
 
 import os
@@ -34,6 +37,23 @@ class Collection:
     equals: list[Member] = field(default_factory=list)
     subsets: list[Member] = field(default_factory=list)
     freed: int = 0
+
+
+@dataclass
+class Almost:
+    path: bytes
+    files: int
+    alloc: int
+    inside: bytes
+    strays: int
+    stray_bytes: int
+    extra: int = 0  # allocated bytes not already in a folder listed for deletion
+    names: list[tuple[bytes, int]] = field(default_factory=list)
+
+
+ALMOST_FILES = 10
+ALMOST_SHARE = 0.01
+NAMED = 5
 
 
 def _above(path: bytes):
@@ -203,13 +223,19 @@ def _ready(pending: set[tuple[bytes, bytes]], choice: _Choice) -> list[tuple[byt
     )
 
 
+def _few(gap: tuple[int, int, int], size: int) -> bool:
+    files, stray_bytes, unread = gap
+    return 0 < files <= ALMOST_FILES and not unread and stray_bytes <= ALMOST_SHARE * size
+
+
 def build(
     conn, exact: dict[bytes, str], threshold: int, progress: float = 15.0
-) -> tuple[list[Collection], int, int, int]:
+) -> tuple[list[Collection], int, int, int, list[Almost]]:
     """(collections, biggest first; how many more free less than `threshold`; how many
-    folders that could go are smaller than `threshold`, and their allocated size). A folder
-    to delete is listed only if it is at least `threshold` itself. `exact` maps each folder
-    that shares its signature with another to that signature."""
+    folders that could go are smaller than `threshold`, and their allocated size; the folders
+    that are almost subsets, biggest first). A folder to delete is listed only if it is at
+    least `threshold` itself. `exact` maps each folder that shares its signature with another
+    to that signature."""
     from dup import similar
 
     by_sig: dict[str, list[bytes]] = defaultdict(list)
@@ -217,7 +243,10 @@ def build(
         by_sig[sig].append(path)
     same = [(paths[0], p) for paths in by_sig.values() for p in paths[1:]]
     pending: set[tuple[bytes, bytes]] = set()
-    for a, b, same_sig in similar.contained(conn, min_size=threshold, progress=progress):
+    candidates = similar.contained(
+        conn, min_size=threshold, min_share=1 - ALMOST_SHARE, progress=progress
+    )
+    for a, b, same_sig in candidates:
         if same_sig:
             same.append((a, b))
         else:
@@ -230,6 +259,13 @@ def build(
     wrappers = {q for p in stats for q in _above(p) if q in stats and stats[q][1] == stats[p][1]}
     pending = {(a, b) for a, b in pending if a not in wrappers and b not in wrappers}
     counted: dict[tuple[bytes, bytes], tuple[int, int]] = {}
+    gap: dict[tuple[bytes, bytes], tuple[int, int, int]] = {}
+
+    def count(batch: list[tuple[bytes, bytes]]) -> None:
+        for (a, b), row in zip(batch, store.set_relations(conn, batch), strict=True):
+            gap[a, b], gap[b, a] = row[:3], row[3:]
+            counted[a, b] = (row[0] + row[2], row[3] + row[5])
+
     store.prepare_sets(conn)
     try:
         while True:
@@ -240,15 +276,42 @@ def build(
                 break
             if progress:
                 log(f"report: counting the files of {len(batch):,} pairs of folders")
-            counted.update(zip(batch, store.set_relations(conn, batch), strict=True))
+            count(batch)
             pending.difference_update(batch)
         listed = [(t, choice.keeper[t]) for t in choice.targets() if t in stats]
-        unsure = [
-            (t, k)
-            for t, k in listed
-            if signed.find(t) != signed.find(k) and (t, k) not in counted and (k, t) not in counted
-        ]
-        counted.update(zip(unsure, store.set_relations(conn, unsure), strict=True))
+        count(
+            [
+                (t, k)
+                for t, k in listed
+                if signed.find(t) != signed.find(k)
+                and (t, k) not in counted
+                and (k, t) not in counted
+            ]
+        )
+        near = sorted(
+            (pair for pair, g in gap.items() if pair[0] in stats and _few(g, stats[pair[0]][3])),
+            key=lambda pair: (-alloc[pair[0]], len(pair[0]), pair[0], gap[pair]),
+        )
+        almost = []
+        for a, b in near:
+            h = choice.holder(b)
+            if h is None or h not in stats or alloc[a] < threshold or not choice.can_go(a):
+                continue
+            if h == a or h in _above(a) or a in _above(h):
+                continue
+            if (a, h) not in gap:
+                count([(a, h)])
+            files, stray_bytes, unread = gap[a, h]
+            if unread or files > ALMOST_FILES:
+                continue
+            choice.take(a, h)
+            if files:
+                almost.append(Almost(a, stats[a][1], stats[a][2], h, files, stray_bytes))
+            else:
+                listed.append((a, h))
+        strays = store.set_strays(conn, [(n.path, n.inside) for n in almost])
+        for n, names in zip(almost, strays, strict=True):
+            n.names = names[:NAMED]
     finally:
         store.drop_sets(conn)
 
@@ -280,4 +343,7 @@ def build(
         c.equals.sort(key=lambda m: (-m.alloc, m.path))
         c.subsets.sort(key=lambda m: (-m.alloc, m.path))
     big = sorted((c for c in result if c.freed >= threshold), key=lambda c: (-c.freed, c.path))
-    return big, len(result) - len(big), small, small_bytes
+    rows = [m.path for c in big for m in c.equals + c.subsets]
+    for n in almost:
+        n.extra = n.alloc - sum(alloc[t] for t in rows if n.path in _above(t))
+    return big, len(result) - len(big), small, small_bytes, almost

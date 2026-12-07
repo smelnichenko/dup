@@ -19,7 +19,7 @@ from importlib import resources
 from tabulate import tabulate
 
 from dup import sets, store
-from dup.sets import Collection
+from dup.sets import Almost, Collection
 from dup.store import get_meta
 from dup.util import fmt_bytes, show_path
 
@@ -76,6 +76,9 @@ class Report:
     small_collections: int = 0
     small_rows: int = 0
     small_bytes: int = 0
+    almost: list[Almost] = field(default_factory=list)
+    total_almost: int = 0  # before --limit
+    almost_extra: int = 0
     unhashed: int = 0
 
 
@@ -133,7 +136,9 @@ def build(conn, *, min_size: int, limit: int | None = None, progress: float = 0.
         groups.append(Group(paths, files, size, alloc, freed[g], sorted(covered[sig])))
 
     groups.sort(key=lambda g: (-g.freed, g.paths[0]))
-    found, unfreeing, small, small_bytes = sets.build(conn, dict(members), threshold, progress)
+    found, unfreeing, small, small_bytes, almost = sets.build(
+        conn, dict(members), threshold, progress
+    )
     rows = sorted(
         (
             Row(m.path, c.path, m.alloc, m.files, c.files, m.lacks)
@@ -156,6 +161,9 @@ def build(conn, *, min_size: int, limit: int | None = None, progress: float = 0.
         small_collections=unfreeing,
         small_rows=small,
         small_bytes=small_bytes,
+        almost=almost[:limit] if limit is not None else almost,
+        total_almost=len(almost),
+        almost_extra=sum(n.extra for n in almost),
         unhashed=store.remaining(conn, all_files=True),
     )
 
@@ -169,6 +177,7 @@ UNHASHED = (
     " be missed: `dup hash --all` reads them."
 )
 TABLES = ("Identical to", "Contained in")
+ALMOST = ("Delete", "Size", "Almost contained in", "Except")
 
 
 def _tables(report: Report) -> list[tuple[str, list[Row]]]:
@@ -183,12 +192,33 @@ def _labels(report: Report):
 
 
 def _summary(report: Report) -> str:
+    freed = fmt_bytes(report.total_freed)
+    if len(report.rows) < report.total_rows:
+        shown = f"top {len(report.rows):,} of {report.total_rows:,} folders"
+        return f"{shown}; deleting all {report.total_rows:,} frees {freed}."
+    if report.total_rows == 1:
+        return f"1 folder; deleting it frees {freed}."
+    return f"{report.total_rows:,} folders; deleting all of them frees {freed}."
+
+
+def _except(n: Almost) -> list[str]:
+    lines = [f"{_count(n.strays, 'file')} ({fmt_bytes(n.stray_bytes)}):"]
+    lines += [show_path(os.path.relpath(path, n.path)) for path, _ in n.names]
+    if n.strays > len(n.names):
+        lines.append(f"and {n.strays - len(n.names):,} more")
+    return lines
+
+
+def _almost_summary(report: Report) -> str:
     shown = (
-        f"top {len(report.rows):,} of {report.total_rows:,}"
-        if len(report.rows) < report.total_rows
-        else f"{len(report.rows):,}"
+        f"top {len(report.almost):,} of {report.total_almost:,} more folders"
+        if len(report.almost) < report.total_almost
+        else _count(report.total_almost, "more folder")
     )
-    return f"{shown} folders; deleting all of them frees {fmt_bytes(report.total_freed)}."
+    return (
+        f"{shown} can go except the files named, which have no copy in the other folder; that"
+        f" frees about {fmt_bytes(report.almost_extra)} more."
+    )
 
 
 def _unlisted(report: Report) -> list[str]:
@@ -240,6 +270,21 @@ def write_text(report: Report, out=None) -> None:
         print(_summary(report), file=out)
     for line in _unlisted(report):
         print(line, file=out)
+    if report.almost:
+        label = _labels(report)
+        table = [
+            (label(n.path), fmt_bytes(n.alloc), label(n.inside), "\n".join(_except(n)))
+            for n in report.almost
+        ]
+        path = max(30, (width - 22 - 50) // 2)
+        grid = tabulate(
+            table,
+            headers=ALMOST,
+            tablefmt="simple_grid",
+            colalign=("left", "right", "left", "left"),
+            maxcolwidths=[path, None, path, 48],
+        )
+        print(f"\n{grid}\n\n{_almost_summary(report)}", file=out)
 
 
 def write_json(report: Report, out=None) -> None:
@@ -259,6 +304,9 @@ def write_json(report: Report, out=None) -> None:
     for r in data["rows"]:
         r["path"], r["also_in"] = show_path(r["path"]), show_path(r["also_in"])
         r["identical"] = not r["lacks"]
+    for n in data["almost"]:
+        n["path"], n["inside"] = show_path(n["path"]), show_path(n["inside"])
+        n["names"] = [{"path": show_path(path), "size": size} for path, size in n["names"]]
     json.dump(data, out, indent=2)
     out.write("\n")
 
@@ -266,11 +314,15 @@ def write_json(report: Report, out=None) -> None:
 def write_csv(report: Report, out=None) -> None:
     out = out or sys.stdout
     w = csv.writer(out)
-    w.writerow(["alloc", "delete", "also_in", "relation", "files", "other_files"])
+    w.writerow(["alloc", "delete", "also_in", "relation", "files", "other_files", "except"])
     for r in report.rows:
         relation = "contained" if r.lacks else "identical"
         row = [r.alloc, show_path(r.path), show_path(r.also_in), relation, r.files, r.other_files]
-        w.writerow(row)
+        w.writerow([*row, 0])
+    for n in report.almost:
+        w.writerow(
+            [n.alloc, show_path(n.path), show_path(n.inside), "almost", n.files, "", n.strays]
+        )
 
 
 # ---- the HTML page ----------------------------------------------------------------------
@@ -337,6 +389,24 @@ def render_html(report: Report) -> str:
         body.append(
             f"<p>No folders whose removal frees at least {esc(fmt_bytes(report.min_size))}.</p>"
         )
+    if report.almost:
+        head = "".join(
+            f"<th{' class="num"' if title == 'Size' else ''}>{esc(title)}</th>" for title in ALMOST
+        )
+        body.append(
+            f'<p class="note">{esc(_almost_summary(report))}</p>'
+            f'<div class="scroll"><table class="pairs almost"><thead><tr>{head}</tr></thead><tbody>'
+        )
+        for n in report.almost:
+            first, *names = _except(n)
+            listed = "".join(f'<div class="path">{esc(name)}</div>' for name in names)
+            body.append(
+                f'<tr><td class="path">{esc(label(n.path))}</td>'
+                f'<td class="num">{esc(fmt_bytes(n.alloc))}</td>'
+                f'<td class="path">{esc(label(n.inside))}</td>'
+                f"<td>{esc(first)}{listed}</td></tr>"
+            )
+        body.append("</tbody></table></div>")
     body.append("</section>")
     template = resources.files("dup").joinpath("report.html").read_text(encoding="utf-8")
     title = f"dup: {fmt_bytes(report.total_freed)} in duplicate folders"
