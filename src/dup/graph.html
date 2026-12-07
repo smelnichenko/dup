@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dup: where the duplicates are</title>
+<style>
+  .viz-root {
+    color-scheme: light;
+    --surface-1: #ffffff;
+    --page: #f9f9f9;
+    --text-primary: #191919;
+    --text-secondary: #666666;
+    --grid: #e7e7e7;
+    --axis: #c2c2c2;
+    --border: rgba(11, 11, 11, 0.10);
+    --area: #84b9f3;      /* blue 250: all data in an area */
+    --dup: #1b64be;       /* blue 550: data that has a duplicate */
+    --link: #257de0;      /* blue 450 */
+    --other: #c2c2c2;     /* de-emphasis for the "Other" bucket */
+    --other-dup: #8a8a8a;
+    --wash: rgba(37, 125, 224, 0.08);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) .viz-root {
+      color-scheme: dark;
+      --surface-1: #191919;
+      --page: #0b0b0b;
+      --text-primary: #efefef;
+      --text-secondary: #9c9c9c;
+      --grid: #303030;
+      --axis: #474747;
+      --border: rgba(255, 255, 255, 0.10);
+      --area: #1757ac;    /* blue 600 */
+      --dup: #6aabf1;     /* blue 300 */
+      --link: #338ced;    /* blue 400 */
+      --other: #474747;
+      --other-dup: #7a7a7a;
+      --wash: rgba(51, 140, 237, 0.12);
+    }
+  }
+  :root[data-theme="dark"] .viz-root {
+    color-scheme: dark;
+    --surface-1: #191919;
+    --page: #0b0b0b;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --border: rgba(255, 255, 255, 0.10);
+    --area: #1757ac;
+    --dup: #6aabf1;
+    --link: #338ced;
+    --other: #474747;
+    --other-dup: #7a7a7a;
+    --wash: rgba(51, 140, 237, 0.12);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body.viz-root {
+    background: var(--page);
+    color: var(--text-primary);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 1180px; margin: 0 auto; padding: 32px 24px 64px; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
+  h2 { font-size: 16px; font-weight: 600; margin: 0 0 12px; }
+  .secondary { color: var(--text-secondary); }
+  .hero { margin: 20px 0 4px; }
+  .hero-figure { font-size: 48px; font-weight: 600; line-height: 1.1; }
+  .hero-caption { color: var(--text-secondary); margin-top: 4px; max-width: 72ch; }
+
+  .filters {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px;
+    margin: 24px 0 12px;
+  }
+  .filters label, .filters .filter-name { color: var(--text-secondary); margin-right: 6px; }
+  .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .segmented button {
+    font: inherit; color: var(--text-primary); background: var(--surface-1);
+    border: 0; padding: 4px 12px; cursor: pointer;
+  }
+  .segmented button + button { border-left: 1px solid var(--border); }
+  .segmented button[aria-pressed="true"] { background: var(--wash); font-weight: 600; }
+  select, .chip button {
+    font: inherit; color: var(--text-primary); background: var(--surface-1);
+    border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px;
+  }
+  .chip { display: none; align-items: center; gap: 8px; }
+  .chip.on { display: inline-flex; }
+  .chip button { cursor: pointer; padding: 2px 8px; }
+
+  .card {
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px;
+    padding: 20px;
+    container-type: inline-size;  /* tables and chart adapt to the card, not the window */
+  }
+  @media (max-width: 600px) {
+    main { padding: 20px 12px 48px; }
+    .card { padding: 14px 12px; }
+  }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 20px; color: var(--text-secondary); font-size: 13px; margin-bottom: 8px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
+  .linekey { width: 18px; height: 0; border-top: 4px solid var(--link); border-radius: 2px; opacity: 0.6; display: inline-block; }
+
+  svg { width: 100%; height: auto; display: block; }
+  .link { fill: none; stroke: var(--link); stroke-linecap: round; opacity: 0.35; transition: opacity 120ms; }
+  .link-hit { fill: none; stroke: transparent; stroke-linecap: round; cursor: pointer; }
+  .node { cursor: pointer; transition: opacity 120ms; }
+  .node:focus { outline: none; }
+  .node:focus-visible .ring { stroke: var(--text-primary); }
+  .node .ring { fill: none; stroke: transparent; stroke-width: 2; }
+  .node .area { fill: var(--area); stroke: var(--surface-1); stroke-width: 2; }
+  .node .dup { fill: var(--dup); }
+  .node.other .area { fill: var(--other); }
+  .node.other .dup { fill: var(--other-dup); }
+  .node text { fill: var(--text-primary); font-size: 12px; }
+  .dim .link { opacity: 0.06; }
+  .dim .link.on { opacity: 0.85; }
+  .dim .node { opacity: 0.3; }
+  .dim .node.on { opacity: 1; }
+  .empty { padding: 48px 0; text-align: center; color: var(--text-secondary); }
+
+  .tooltip {
+    position: fixed; z-index: 10; pointer-events: none; display: none;
+    max-width: min(440px, calc(100vw - 16px)); padding: 10px 12px; border-radius: 8px;
+    background: var(--surface-1); color: var(--text-primary);
+    border: 1px solid var(--border); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+    font-size: 13px;
+  }
+  .tooltip strong { font-size: 15px; font-weight: 600; display: block; }
+  .tooltip .row { color: var(--text-secondary); }
+  .tooltip .path { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+
+  .tables { display: grid; grid-template-columns: 1fr; gap: 20px; margin-top: 20px; }
+  .tables > * { min-width: 0; }  /* without this a wide table stretches its column off-screen */
+  .table-wrap { overflow-x: auto; }
+  @media (min-width: 980px) { .tables { grid-template-columns: 1fr 1fr; } .tables .wide { grid-column: 1 / -1; } }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; font-weight: 600; color: var(--text-secondary); padding: 6px 8px; border-bottom: 1px solid var(--axis); }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td.paths { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+  td.paths div + div { margin-top: 2px; }
+  td.full { overflow-wrap: anywhere; }
+
+  /* Narrow cards: each row becomes a block. The name or paths take the full width and the
+     figures flow beside each other, each labelled with its column name. */
+  @container (max-width: 440px) {
+    table.stack thead {
+      position: absolute; width: 1px; height: 1px; overflow: hidden;
+      clip-path: inset(50%); white-space: nowrap;
+    }
+    table.stack tr { display: flex; flex-wrap: wrap; gap: 2px 16px; padding: 8px 0; border-bottom: 1px solid var(--grid); }
+    table.stack td { display: block; border: 0; padding: 0; text-align: left; }
+    table.stack td.full { flex-basis: 100%; }
+    table.stack td[data-label]::before { content: attr(data-label) " "; color: var(--text-secondary); }
+  }
+  .keep { color: var(--text-secondary); font-family: system-ui, sans-serif; margin-right: 6px; }
+  .bar { display: inline-block; height: 8px; border-radius: 4px; background: var(--link); vertical-align: middle; margin-right: 8px; }
+  .note { color: var(--text-secondary); font-size: 13px; margin-top: 8px; }
+</style>
+</head>
+<body class="viz-root">
+<main>
+  <h1>Where the duplicates are</h1>
+  <div class="secondary" id="subtitle"></div>
+  <div class="hero">
+    <div class="hero-figure" id="hero"></div>
+    <div class="hero-caption" id="hero-caption"></div>
+  </div>
+
+  <div class="filters" role="group" aria-label="View">
+    <div><span class="filter-name">Areas are folders at depth</span><span class="segmented" id="depths"></span></div>
+    <div><label for="limit">Show</label><select id="limit"></select></div>
+    <div class="chip" id="chip"><span id="chip-text"></span><button type="button" id="clear">Clear</button></div>
+  </div>
+
+  <figure class="card" style="margin: 0">
+    <div class="legend">
+      <span><i class="swatch" style="background: var(--area)"></i>All data in the area (circle area is to scale)</span>
+      <span><i class="swatch" style="background: var(--dup)"></i>Data with a duplicate copy</span>
+      <span><i class="linekey"></i>Duplicate data two areas share (width is to scale)</span>
+    </div>
+    <div id="chart"></div>
+    <figcaption class="note">Hover or focus an area or link for details. Click an area to filter the tables below; click it again or press Escape to clear.</figcaption>
+  </figure>
+
+  <div class="tables">
+    <section class="card"><h2>Connections</h2><div class="table-wrap"><table id="links-table"></table></div></section>
+    <section class="card"><h2>Areas</h2><div class="table-wrap"><table id="areas-table"></table></div></section>
+    <section class="card wide"><h2>Duplicate groups</h2><div class="table-wrap"><table id="groups-table"></table></div><div class="note" id="groups-note"></div></section>
+  </div>
+</main>
+<div class="tooltip" id="tooltip" role="status"></div>
+
+<script type="application/json" id="dup-data">__DUP_DATA__</script>
+<script>
+(() => {
+  "use strict";
+  const D = JSON.parse(document.getElementById("dup-data").textContent);
+  const SVGNS = "http://www.w3.org/2000/svg";
+  const state = { depth: D.depths[0], limit: D.limits[1], pinned: null, hover: null };
+
+  // ---- formatting ---------------------------------------------------------
+  function fmtBytes(n) {
+    if (n < 1024) return Math.round(n) + " B";
+    const units = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    let i = -1;
+    do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
+    return n.toFixed(1) + " " + units[i];
+  }
+  const fmtInt = (n) => n.toLocaleString("en-US");
+  const pct = (part, whole) => whole > 0 ? Math.round(100 * Math.min(part, whole) / whole) + "%" : "–";
+  // Drop leading folders rather than cutting a name in half: the end is the specific part.
+  function shorten(text, max) {
+    if (text.length <= max) return text;
+    const parts = text.split("/");
+    while (parts.length > 1 && ("…/" + parts.join("/")).length > max) parts.shift();
+    const tail = "…/" + parts.join("/");
+    return tail.length <= max ? tail : "…" + text.slice(text.length - max + 1);
+  }
+  function el(tag, attrs, text) {
+    const node = tag.startsWith("svg:") ? document.createElementNS(SVGNS, tag.slice(4)) : document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, v);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // ---- header -------------------------------------------------------------
+  const describe = (i) => "scanned " + i.scanned_at.replace("T", " ");
+  const names = D.with_names ? "Names compared." : "Names ignored, so renamed copies count.";
+  document.getElementById("subtitle").textContent = D.inputs.length === 1
+    ? D.inputs[0].path + " · " + describe(D.inputs[0]) + " · " + names
+    : D.inputs.length + " inputs: " + D.inputs.map((i) => i.path + " (" + describe(i) + ")").join(" · ") + ". " + names;
+  document.getElementById("hero").textContent = fmtBytes(D.total_freed) + " could be freed";
+  let caption = "by deleting the extra copies in " + fmtInt(D.total_groups) +
+    " duplicate group" + (D.total_groups === 1 ? "" : "s") + " that each free at least " +
+    fmtBytes(D.min_size) + ".";
+  if (D.hardlinked_groups) caption += " " + fmtInt(D.hardlinked_groups) + " more groups are hardlinked copies that take no extra space.";
+  document.getElementById("hero-caption").textContent = caption;
+
+  // ---- filters ------------------------------------------------------------
+  const depthBox = document.getElementById("depths");
+  for (const d of D.depths) {
+    const b = el("button", { type: "button", "aria-pressed": String(d === state.depth) }, String(d));
+    b.addEventListener("click", () => {
+      state.depth = d; state.pinned = null;
+      for (const other of depthBox.children) other.setAttribute("aria-pressed", String(other === b));
+      render();
+    });
+    depthBox.appendChild(b);
+  }
+  const limitSel = document.getElementById("limit");
+  for (const n of D.limits) {
+    const o = el("option", { value: String(n) }, "up to " + n + " areas");
+    if (n === state.limit) o.selected = true;
+    limitSel.appendChild(o);
+  }
+  limitSel.addEventListener("change", () => { state.limit = Number(limitSel.value); state.pinned = null; render(); });
+  document.getElementById("clear").addEventListener("click", () => { state.pinned = null; update(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.pinned !== null) { state.pinned = null; update(); } });
+
+  // ---- tooltip ------------------------------------------------------------
+  const tip = document.getElementById("tooltip");
+  function showTip(lines, x, y) {
+    tip.replaceChildren();
+    for (const [kind, text] of lines) tip.appendChild(el(kind === "strong" ? "strong" : "div", { class: kind }, text));
+    tip.style.display = "block";
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.left = Math.max(8, Math.min(x + 14, window.innerWidth - w - 8)) + "px";
+    tip.style.top = Math.max(8, Math.min(y + 14, window.innerHeight - h - 8)) + "px";
+  }
+  function hideTip() { tip.style.display = "none"; }
+  function anchorOf(target) { const r = target.getBoundingClientRect(); return [r.right, r.top]; }
+
+  // ---- the current view ---------------------------------------------------
+  let view = null;
+  let linkEls = [], nodeEls = [];
+
+  function nodeLines(n) {
+    const lines = [["strong", fmtBytes(n.size)], ["row", n.label]];
+    lines.push(["row", fmtBytes(n.dup) + " has a duplicate copy (" + pct(n.dup, n.size) + ")"]);
+    if (n.internal > 0) lines.push(["row", fmtBytes(n.internal) + " duplicated within this area"]);
+    const partners = view.links
+      .filter((l) => l.a === n.index || l.b === n.index)
+      .slice(0, 4)
+      .map((l) => view.nodes[l.a === n.index ? l.b : l.a].label + " " + fmtBytes(l.bytes));
+    if (partners.length) lines.push(["row", "Shares most with: " + partners.join(", ")]);
+    return lines;
+  }
+  function linkLines(l) {
+    const lines = [["strong", fmtBytes(l.bytes) + " shared"],
+      ["row", view.nodes[l.a].label + " ↔ " + view.nodes[l.b].label],
+      ["row", fmtInt(l.groups.length) + " duplicate group" + (l.groups.length === 1 ? "" : "s")]];
+    for (const gi of l.groups.slice(0, 3)) {
+      const g = D.groups[gi];
+      lines.push(["row", fmtBytes(g.alloc) + " per copy:"]);
+      for (const label of g.labels.slice(0, 4)) lines.push(["path", label]);
+      if (g.labels.length > 4) lines.push(["row", "…and " + (g.labels.length - 4) + " more copies"]);
+    }
+    if (l.groups.length > 3) lines.push(["row", "…and " + (l.groups.length - 3) + " more in the table below"]);
+    return lines;
+  }
+
+  // ---- layouts, in real pixels so labels are always 12px -------------------
+  const LABEL_PX = 6.8;  // average width of one character of a 12px label
+
+  // Radius left for the circle layout once the longest label fits on either side.
+  function circleRoom(nodes, width) {
+    const longest = Math.min(32, Math.max(...nodes.map((n) => n.label.length)));
+    return (width / 2 - (longest * LABEL_PX + 16)) / 1.3;
+  }
+  const MIN_CIRCLE_R = 150;  // below this the circle gets cramped: use the column instead
+
+  // Wide: areas around a circle, labels outside it, links curving through the middle.
+  function layoutCircle(nodes, width) {
+    const PAD = 8, MIN_R = 4;
+    const R = Math.min(260, circleRoom(nodes, width));
+    const W = width, H = Math.round(2 * (1.3 * R + 30)), cx = W / 2, cy = H / 2;
+    const maxSize = Math.max(1, ...nodes.map((n) => n.size));
+    const sumSqrt = nodes.reduce((s, n) => s + Math.sqrt(n.size), 0) || 1;
+    const fitK = (2 * Math.PI * R * 0.9 - nodes.length * 2 * PAD) / (2 * sumSqrt);
+    const k = Math.max(0, Math.min((R * 0.3) / Math.sqrt(maxSize), fitK));
+    for (const n of nodes) n.r = Math.max(MIN_R, k * Math.sqrt(n.size));
+    const total = nodes.reduce((s, n) => s + n.r + PAD, 0);
+    let acc = 0;
+    for (const n of nodes) {
+      const span = ((n.r + PAD) / total) * 2 * Math.PI;
+      const angle = -Math.PI / 2 + acc + span / 2;
+      acc += span;
+      const cos = Math.cos(angle), sin = Math.sin(angle);
+      n.x = cx + R * cos;
+      n.y = cy + R * sin;
+      n.lx = cx + (R + n.r + 10) * cos;
+      n.ly = cy + (R + n.r + 10) * sin;
+      n.anchor = cos > 0.15 ? "start" : cos < -0.15 ? "end" : "middle";
+      n.dy = sin > 0.85 ? "0.9em" : sin < -0.85 ? "-0.3em" : "0.35em";
+      n.text = shorten(n.label, 32);
+    }
+    const linkPath = (a, b) => {
+      const qx = cx + ((a.x + b.x) / 2 - cx) * 0.25, qy = cy + ((a.y + b.y) / 2 - cy) * 0.25;
+      return "M" + a.x + "," + a.y + " Q" + qx + "," + qy + " " + b.x + "," + b.y;
+    };
+    return { W, H, linkPath, maxLink: 18 };
+  }
+
+  // Narrow: areas stacked in one column with names to the right, links as arcs on the left.
+  function layoutColumn(nodes, width) {
+    const MIN_R = 4;
+    const rMax = Math.max(10, Math.min(26, width * 0.07));
+    const maxSize = Math.max(1, ...nodes.map((n) => n.size));
+    for (const n of nodes) n.r = Math.max(MIN_R, rMax * Math.sqrt(n.size / maxSize));
+    const arcSpace = Math.max(48, Math.min(160, width * 0.3));
+    const x = arcSpace + rMax;
+    const labelX = x + rMax + 10;
+    const chars = Math.max(8, Math.floor((width - labelX - 8) / LABEL_PX));
+    let y = 12;
+    for (const n of nodes) {
+      const rowH = Math.max(2 * n.r + 10, 36);
+      n.x = x;
+      n.y = y + rowH / 2;
+      y += rowH;
+      n.lx = labelX;
+      n.ly = n.y;
+      n.anchor = "start";
+      n.dy = "0.35em";
+      n.text = shorten(n.label, chars);
+    }
+    // Half an ellipse from the upper area to the lower one, bulging left (sweep flag 0),
+    // flattened so that even the longest arc stays inside the left margin.
+    const linkPath = (a, b) => {
+      const [top, bottom] = a.y < b.y ? [a, b] : [b, a];
+      const ry = (bottom.y - top.y) / 2;
+      const rx = Math.min(arcSpace - 6, ry);
+      return "M" + x + "," + top.y + " A" + rx + "," + ry + " 0 0 0 " + x + "," + bottom.y;
+    };
+    return { W: width, H: y + 12, linkPath, maxLink: Math.min(12, rMax * 0.6) };
+  }
+
+  let lastWidth = 0;
+  function render() {
+    view = D.views[state.depth + ":" + state.limit];
+    view.nodes.forEach((n, i) => { n.index = i; });
+    const chart = document.getElementById("chart");
+    chart.replaceChildren();
+    linkEls = []; nodeEls = [];
+    if (!D.groups.length) {
+      lastWidth = Math.round(chart.clientWidth);
+      chart.appendChild(el("div", { class: "empty" }, "No duplicate trees that free at least " + fmtBytes(D.min_size) + "."));
+      update();
+      return;
+    }
+
+    const width = Math.max(280, Math.round(chart.clientWidth || 960));
+    lastWidth = width;
+    const nodes = view.nodes;
+    const lay = circleRoom(nodes, width) >= MIN_CIRCLE_R
+      ? layoutCircle(nodes, width) : layoutColumn(nodes, width);
+    const W = lay.W, H = lay.H;
+
+    const svg = el("svg:svg", { viewBox: "0 0 " + W + " " + H, role: "img",
+      "aria-label": "Areas as circles sized by data, linked by the duplicate data they share. The tables below list the same numbers." });
+    const linkLayer = el("svg:g", {}), hitLayer = el("svg:g", {}), nodeLayer = el("svg:g", {});
+    svg.append(linkLayer, hitLayer, nodeLayer);  // areas stay hoverable above link targets
+
+    const maxBytes = Math.max(1, ...view.links.map((l) => l.bytes));
+    for (const l of view.links) {
+      const d = lay.linkPath(nodes[l.a], nodes[l.b]);
+      const width = Math.max(1.5, (lay.maxLink * l.bytes) / maxBytes);
+      const path = el("svg:path", { d, class: "link", "stroke-width": width });
+      const hit = el("svg:path", { d, class: "link-hit", "stroke-width": Math.max(14, width + 8) });
+      l.el = path;
+      linkLayer.appendChild(path);
+      hitLayer.appendChild(hit);
+      hit.addEventListener("pointermove", (e) => { state.hover = { link: l }; applyHighlight(); showTip(linkLines(l), e.clientX, e.clientY); });
+      hit.addEventListener("pointerleave", () => { state.hover = null; applyHighlight(); hideTip(); });
+      linkEls.push(l);
+    }
+
+    for (const n of nodes) {
+      const g = el("svg:g", { class: "node" + (n.other ? " other" : ""), tabindex: "0", role: "button",
+        "aria-label": n.label + ": " + fmtBytes(n.size) + ", " + fmtBytes(n.dup) + " has a duplicate copy" });
+      g.appendChild(el("svg:circle", { class: "ring", cx: n.x, cy: n.y, r: n.r + 4 }));
+      g.appendChild(el("svg:circle", { class: "area", cx: n.x, cy: n.y, r: n.r }));
+      const share = n.size > 0 ? Math.min(1, n.dup / n.size) : 0;
+      if (share > 0) g.appendChild(el("svg:circle", { class: "dup", cx: n.x, cy: n.y, r: Math.max(1.5, n.r * Math.sqrt(share)) }));
+      // A transparent target at least 24px across, bigger than small circles.
+      g.appendChild(el("svg:circle", { cx: n.x, cy: n.y, r: Math.max(12, n.r + 4), fill: "transparent" }));
+
+      g.appendChild(el("svg:text", { x: n.lx, y: n.ly, dy: n.dy, "text-anchor": n.anchor }, n.text));
+
+      const enter = (x, y) => { state.hover = { node: n.index }; applyHighlight(); showTip(nodeLines(n), x, y); };
+      const leave = () => { state.hover = null; applyHighlight(); hideTip(); };
+      g.addEventListener("pointermove", (e) => enter(e.clientX, e.clientY));
+      g.addEventListener("pointerleave", leave);
+      g.addEventListener("focus", () => { const [x, y] = anchorOf(g); enter(x, y); });
+      g.addEventListener("blur", leave);
+      const toggle = () => { state.pinned = state.pinned === n.index ? null : n.index; update(); };
+      g.addEventListener("click", toggle);
+      g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+      n.el = g;
+      nodeLayer.appendChild(g);
+      nodeEls.push(n);
+    }
+    chart.appendChild(svg);
+    update();
+  }
+
+  function applyHighlight() {
+    const svg = document.querySelector("#chart svg");
+    if (!svg) return;
+    const focus = state.hover || (state.pinned !== null ? { node: state.pinned } : null);
+    svg.classList.toggle("dim", focus !== null);
+    if (!focus) return;
+    const onNodes = new Set();
+    for (const l of linkEls) {
+      const on = focus.link ? l === focus.link : (l.a === focus.node || l.b === focus.node);
+      l.el.classList.toggle("on", on);
+      if (on) { onNodes.add(l.a); onNodes.add(l.b); }
+    }
+    if (focus.node !== undefined) onNodes.add(focus.node);
+    for (const n of nodeEls) n.el.classList.toggle("on", onNodes.has(n.index));
+  }
+
+  // ---- tables (the same numbers, readable without hovering) ----------------
+  // headers: [text, class, full]. The "full" column takes the whole width on narrow cards;
+  // every other cell gets its column name as data-label, shown in front of it there.
+  function fillTable(table, headers, rows) {
+    table.classList.add("stack");
+    table.replaceChildren();
+    const head = el("tr");
+    for (const [text, cls] of headers) head.appendChild(el("th", cls ? { class: cls } : {}, text));
+    table.appendChild(el("thead")).appendChild(head);
+    const body = table.appendChild(el("tbody"));
+    for (const cells of rows) {
+      const tr = body.appendChild(el("tr"));
+      cells.forEach((cell, i) => {
+        const [text, , full] = headers[i];
+        if (full) cell.classList.add("full");
+        else cell.dataset.label = text;
+        tr.appendChild(cell);
+      });
+    }
+    if (!rows.length) {
+      const td = el("td", { colspan: String(headers.length), class: "secondary" }, "Nothing here.");
+      body.appendChild(el("tr")).appendChild(td);
+    }
+  }
+  const td = (text, cls) => el("td", cls ? { class: cls } : {}, text);
+
+  function update() {
+    applyHighlight();
+    const p = state.pinned;
+    const chip = document.getElementById("chip");
+    chip.classList.toggle("on", p !== null);
+    if (p !== null) document.getElementById("chip-text").textContent = "Showing " + view.nodes[p].label;
+
+    const links = view.links.filter((l) => p === null || l.a === p || l.b === p);
+    const maxBytes = Math.max(1, ...links.map((l) => l.bytes));
+    fillTable(document.getElementById("links-table"),
+      [["Between", "", true], ["Shared", "num"], ["Groups", "num"]],
+      links.slice(0, 50).map((l) => {
+        const shared = td("", "num");
+        shared.append(el("span", { class: "bar", style: "width:" + Math.max(2, (80 * l.bytes) / maxBytes) + "px" }), fmtBytes(l.bytes));
+        return [td(view.nodes[l.a].label + " ↔ " + view.nodes[l.b].label), shared, td(fmtInt(l.groups.length), "num")];
+      }));
+
+    const areas = view.nodes.filter((n) => p === null || n.index === p).slice().sort((x, y) => y.dup - x.dup || y.size - x.size);
+    fillTable(document.getElementById("areas-table"),
+      [["Area", "", true], ["Size", "num"], ["Has a copy", "num"], ["Within", "num"]],
+      areas.map((n) => [td(n.label), td(fmtBytes(n.size), "num"),
+        td(fmtBytes(n.dup) + " · " + pct(n.dup, n.size), "num"), td(n.internal ? fmtBytes(n.internal) : "–", "num")]));
+
+    const ids = p === null ? D.groups.map((_, i) => i) : view.nodes[p].groups;
+    const shown = ids.slice(0, 100);
+    fillTable(document.getElementById("groups-table"),
+      [["Frees", "num"], ["Copies", "num"], ["Each", "num"], [(D.inputs.length === 1 ? "Copies, under " + D.inputs[0].path : "Copies") + " (hover for the full path)", "", true]],
+      shown.map((gi) => {
+        const g = D.groups[gi];
+        const paths = el("td", { class: "paths" });
+        g.paths.forEach((path, i) => {
+          const row = paths.appendChild(el("div", { title: path }));
+          if (i === 0) row.appendChild(el("span", { class: "keep" }, "keep"));
+          row.appendChild(document.createTextNode(g.labels[i]));
+        });
+        if (g.covered) paths.appendChild(el("div", { class: "secondary" }, "+" + g.covered + " more inside copies listed elsewhere"));
+        return [td(fmtBytes(g.freed), "num"), td(String(g.paths.length), "num"), td(fmtBytes(g.alloc), "num"), paths];
+      }));
+    let note = "";
+    if (ids.length > shown.length) note = "Showing the 100 largest of " + fmtInt(ids.length) + " groups.";
+    if (D.total_groups > D.groups.length) note += (note ? " " : "") + "The map includes the " + fmtInt(D.groups.length) + " largest of " + fmtInt(D.total_groups) + " groups; `dup report` lists them all.";
+    document.getElementById("groups-note").textContent = note;
+  }
+
+  render();
+  const chartBox = document.getElementById("chart");
+  new ResizeObserver(() => {
+    const w = Math.round(chartBox.clientWidth);
+    if (w && Math.abs(w - lastWidth) >= 8) render();
+  }).observe(chartBox);
+})();
+</script>
+</body>
+</html>

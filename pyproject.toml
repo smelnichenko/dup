@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]  # 77 reads the SPDX license field
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dup"
+version = "0.1.0"
+description = "Find duplicate and partly duplicate folders across disks (report only)"
+readme = "README.md"
+requires-python = ">=3.13"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = ["duckdb>=2.0", "alembic", "sqlalchemy", "duckdb-engine"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+dup = "dup.cli:run"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+dup = ["graph.html", "migrations/*", "migrations/versions/*.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The tests build real folder trees: keep them on disk, since /tmp is often a RAM disk.
+addopts = "--basetemp=.scratch/pytest"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+extend-exclude = ["src/dup/migrations"]  # Alembic's generated files, kept as generated
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["dup", "conftest"]
