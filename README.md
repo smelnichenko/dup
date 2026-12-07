@@ -23,6 +23,7 @@ Its one compiled dependency is [DuckDB](https://duckdb.org), which has ready-mad
 
 ```bash
 dup scan /data /mnt/old-disk     # list every file; add or rescan folders
+dup scan /data --exclude .cache --exclude '*.tmp'   # leave names out, at any depth
 dup hash                         # read the files that could be duplicates
 dup dirsig                       # work out each folder's signature
 dup report --min-size 1G         # folders to keep, with their equals and subsets
@@ -37,6 +38,7 @@ dup forget /mnt/old-disk         # drop a folder from the index
 
 - **The index** is one file, `./dup.duckdb` by default; choose another with `--db`. It must not be inside a scanned folder.
 - **Folders you can't read** are recorded as errors and never matched. Run `scan` and `hash` with `sudo` to include them; the index is handed back to your user afterwards.
+- **Excluded names are remembered.** `--exclude` patterns are saved with the folder, so later scans of it skip the same names; give new ones to replace them, or `--no-exclude` to drop them. An excluded folder is never opened.
 - **Long runs are safe to stop.** A scan checkpoints about once a minute and resumes when you scan the same folder again. `hash` keeps every finished hash.
 - **Disks can come and go.** A disk that isn't mounted stays in the index, and its files are hashed when it is back.
 

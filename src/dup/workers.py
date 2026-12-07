@@ -7,12 +7,14 @@ so worker processes start fast.
 """
 
 import errno
+import fnmatch
 import hashlib
 import os
 import signal
 import stat
 import sys
 from collections import deque
+from collections.abc import Sequence
 
 STAT_CHUNK = 512  # entries per stat task in pass 2
 
@@ -60,13 +62,15 @@ def _open(path: bytes, flags: int) -> int:
     return os.open(path, flags)
 
 
-def list_dirs(paths: list[bytes]) -> list[tuple]:
+def list_dirs(paths: list[bytes], excludes: Sequence[bytes] = ()) -> list[tuple]:
     """For each folder: (dev, ino, error, entries), entries being (name, inode number, type)
     with type d, f, l or o, or ? when even a stat couldn't tell. The folder is opened as a
     folder and never through a symlink, so one that was swapped for a link since its parent
     was listed is an error, not a walk into somewhere else."""
     out = []
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    wild = [p for p in excludes if set(p) & set(b"*?[")]
+    exact = set(excludes) - set(wild)
     for path in paths:
         entries: list[tuple[bytes, int, str]] = []
         error = None
@@ -84,6 +88,8 @@ def list_dirs(paths: list[bytes]) -> list[tuple]:
             with os.scandir(fd if fd is not None else path) as it:
                 for e in it:
                     name = os.fsencode(e.name)
+                    if name in exact or any(fnmatch.fnmatchcase(name, p) for p in wild):
+                        continue
                     try:
                         if e.is_dir(follow_symlinks=False):
                             kind = "d"

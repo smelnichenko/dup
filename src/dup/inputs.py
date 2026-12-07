@@ -29,6 +29,7 @@ class Disks:
 class Input:
     path: bytes
     mounted: bool  # the folder is a mount point
+    excludes: tuple[bytes, ...] | None = None
 
 
 def plain(target: str | bytes | os.PathLike, disks: Disks) -> Input:

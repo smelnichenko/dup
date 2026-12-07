@@ -314,11 +314,29 @@ def pending_scans(conn) -> list[tuple]:
     ).fetchall()
 
 
-def create_scan(conn, path: bytes, mounted: bool, started_at: str) -> int:
+def create_scan(
+    conn, path: bytes, mounted: bool, started_at: str, excludes: Sequence[bytes] = ()
+) -> int:
     return conn.execute(
-        "INSERT INTO scans (path, mounted, started_at) VALUES (?, ?, ?) RETURNING id",
-        [path, mounted, started_at],
+        "INSERT INTO scans (path, mounted, started_at, excludes)"
+        " VALUES (?, ?, ?, CAST(? AS BLOB[])) RETURNING id",
+        [path, mounted, started_at, list(excludes)],
     ).fetchone()[0]
+
+
+def saved_excludes(conn, path: bytes) -> tuple[list[bytes] | None, list[bytes] | None]:
+    """The exclude patterns saved for this folder by its input and by its unfinished scan;
+    None where there is no such input or scan."""
+    found = []
+    for table in ("inputs", "scans"):
+        row = conn.execute(f"SELECT excludes FROM {table} WHERE path = ?", [path]).fetchone()
+        found.append(None if row is None else sorted(row[0] or []))
+    return found[0], found[1]
+
+
+def input_excludes(conn) -> dict[bytes, list[bytes]]:
+    rows = conn.execute("SELECT path, excludes FROM inputs").fetchall()
+    return {path: sorted(excludes or []) for path, excludes in rows}
 
 
 def load_stack(conn, scan_id: int) -> list[tuple]:
@@ -516,7 +534,14 @@ WHERE n.scan = $scan
 """
 
 
-def commit_scan(conn, scan_id: int, path: bytes, mounted: bool, scanned_at: str) -> tuple:
+def commit_scan(
+    conn,
+    scan_id: int,
+    path: bytes,
+    mounted: bool,
+    scanned_at: str,
+    excludes: Sequence[bytes] = (),
+) -> tuple:
     """Make a finished scan the input for its folder: replace the input's previous rows with
     the scan's, carry the hashes of unchanged files over, prune, mark signatures stale.
     Returns the input's totals (dirs, files, symlinks, other, bytes, errors). The caller
@@ -541,8 +566,8 @@ def commit_scan(conn, scan_id: int, path: bytes, mounted: bool, scanned_at: str)
     dirs, files, _, _, size, errors = totals
     conn.execute(
         "UPDATE inputs SET mounted = ?, scanned_at = ?, dirs = ?, files = ?, bytes = ?,"
-        " errors = ? WHERE id = ?",
-        [mounted, scanned_at, dirs, files, size, errors, input_id],
+        " errors = ?, excludes = CAST(? AS BLOB[]) WHERE id = ?",
+        [mounted, scanned_at, dirs, files, size, errors, list(excludes), input_id],
     )
     return totals
 

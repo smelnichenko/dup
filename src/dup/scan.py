@@ -32,7 +32,7 @@ import stat
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from dup import DupError, store, workers
 from dup.inputs import Disks, Input, check_overlap, within
@@ -293,7 +293,8 @@ class _Scanner:
                 while not draining and self.queue and len(pending) < limit:
                     take = min(DIRS_PER_TASK, max(1, len(self.queue) // self.cores))
                     batch = [self.queue.pop() for _ in range(take)]
-                    pending[pool.submit(workers.list_dirs, [item[3] for item in batch])] = batch
+                    paths = [item[3] for item in batch]
+                    pending[pool.submit(workers.list_dirs, paths, self.inp.excludes)] = batch
                     dirty = True
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for fut in done:
@@ -419,7 +420,7 @@ def changed_filesystem(conn, inp: Input, include_pending: bool = True) -> str | 
 def _finalize(conn, inp: Input, scan_id: int) -> ScanStats:
     """Move a finished scan into the index, in the caller's transaction."""
     store.fold_hashes(conn)
-    totals = store.commit_scan(conn, scan_id, inp.path, inp.mounted, now())
+    totals = store.commit_scan(conn, scan_id, inp.path, inp.mounted, now(), inp.excludes)
     s = ScanStats(path=inp.path)
     s.dirs, s.files, s.symlinks, s.other, s.bytes, s.errors = totals
     return s
@@ -435,6 +436,7 @@ def scan_input(
     checkpoint: float | None = None,
     accept_missing: bool = False,
 ) -> ScanStats:
+    inp = with_excludes(conn, inp, restart)
     pending = store.pending_scan(conn, inp.path)
     if pending and restart:
         with transaction(conn):
@@ -457,7 +459,7 @@ def scan_input(
         else:
             # Created inside the transaction: interrupted before its first checkpoint, the
             # scan leaves nothing behind and simply starts over next time.
-            scan_id = store.create_scan(conn, inp.path, inp.mounted, now())
+            scan_id = store.create_scan(conn, inp.path, inp.mounted, now(), inp.excludes)
             phase, rows = "list", []
         scanner = _Scanner(conn, inp, scan_id, disks, progress, cores, list(rows), checkpoint)
         if pending:
@@ -483,6 +485,25 @@ def scan_input(
         raise
     stats.resumed = scanner.stats.resumed
     return stats
+
+
+def with_excludes(conn, inp: Input, restart: bool = False) -> Input:
+    """The input with the patterns its scan will use: the ones given, else the ones saved. An
+    interrupted scan keeps the patterns it started with."""
+    saved, started = store.saved_excludes(conn, inp.path)
+    given = None if inp.excludes is None else sorted(set(inp.excludes))
+    if started is not None and not restart:
+        if given is not None and given != started:
+            was = ", ".join(show_path(p) for p in started) or "none"
+            raise DupError(
+                f"the interrupted scan of {show_path(inp.path)} was started with other exclude"
+                f" patterns ({was}). Resume it without --exclude, or pass --restart to start"
+                " over with the new ones"
+            )
+        given = started
+    elif given is None:
+        given = saved or []
+    return replace(inp, excludes=tuple(given))
 
 
 def _lost_message(path: bytes, lost: list[tuple[bytes, str]]) -> str:
@@ -514,6 +535,7 @@ def scan(
         reason = changed_filesystem(conn, inp, include_pending=not restart)
         if reason:
             raise DupError(reason)
+        with_excludes(conn, inp, restart)
     return [
         scan_input(conn, inp, disks, progress, cores, restart, checkpoint, accept_missing)
         for inp in inputs

@@ -9,6 +9,7 @@ import shutil
 import signal
 import sys
 import traceback
+from dataclasses import replace
 
 import duckdb
 
@@ -80,11 +81,34 @@ def _rescan_all(conn, given: set[bytes], disks: Disks) -> list[inputs.Input]:
     return found
 
 
+def _patterns(args) -> tuple[bytes, ...] | None:
+    """The exclude patterns for the folders named: None keeps what the index has saved."""
+    if args.no_exclude:
+        given: list[str] = []
+    elif args.exclude:
+        given = args.exclude
+    else:
+        return None
+    if not args.folders:
+        raise DupError(
+            "--exclude and --no-exclude apply to the folders named; with --all alone every"
+            " input keeps its own patterns"
+        )
+    for pattern in given:
+        if not pattern or "/" in pattern:
+            raise DupError(
+                f"not a name pattern: {pattern!r}. A pattern is matched against one name, so"
+                " it can't be empty or contain '/'"
+            )
+    return tuple(os.fsencode(p) for p in given)
+
+
 def cmd_scan(args) -> None:
     if not args.folders and not args.all:
         raise DupError("name the folders to scan, or pass --all to rescan every input in the index")
     disks = Disks()
-    new = inputs.resolve(args.folders, disks)
+    patterns = _patterns(args)
+    new = [replace(i, excludes=patterns) for i in inputs.resolve(args.folders, disks)]
     scan.check_output(None, args.db, "database", new)
     conn = _connect(args, create=bool(args.folders))
     try:
@@ -251,13 +275,16 @@ def cmd_status(args) -> None:
             print("inputs:   none yet (dup scan FOLDER...)")
             return
         online = scan.online_inputs(conn, Disks())
+        excluded = store.input_excludes(conn)
         width = max(len(show_path(p)) for p in [r[1] for r in rows] + [r[0] for r in pending])
         print(f"inputs:   {len(rows)}")
         for input_id, path, scanned_at, files, size, errors in rows:
             state = "connected" if input_id in online else "NOT CONNECTED"
+            skipped = ", ".join(show_path(p) for p in excluded.get(path, ()))
             print(
                 f"  {show_path(path):<{width}}  {state} · scanned {scanned_at} ·"
                 f" {files:,} files ({fmt_bytes(size)}) · {errors:,} errors"
+                + (f" · excluding {skipped}" if skipped else "")
             )
         for path, phase, names, left, stated, started, checkpoint in pending:
             where = (
@@ -375,6 +402,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--all", action="store_true", help="also rescan every input already in the index"
         " (inputs whose disk isn't connected are skipped)",
     )  # fmt: skip
+    skip = p.add_mutually_exclusive_group()
+    skip.add_argument(
+        "--exclude",
+        action="append",
+        metavar="PATTERN",
+        help="skip every file and folder with this name, at any depth; * ? [] match as in a"
+        " shell. May be given several times. Saved with the folder: later scans of it use the"
+        " same patterns unless new ones are given",
+    )
+    skip.add_argument(
+        "--no-exclude", action="store_true", help="drop the patterns saved for these folders"
+    )
     p.add_argument(
         "--accept-missing",
         action="store_true",
