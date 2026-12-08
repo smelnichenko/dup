@@ -321,3 +321,21 @@ def test_identical_folders_are_one_row(tmp_path, pipeline, capsys):
         conn.close()
     assert "<th>Identical folders</th>" in page and "rowspan" not in page
     assert page.count('<div class="path">') == 3
+
+
+def test_an_identical_copy_wins_over_a_folder_that_wraps_another_copy(tmp_path, pipeline):
+    """`pack` is the third copy plus one small file, so it holds everything the copies hold.
+    The copies are still three identical folders; they aren't "contained in pack"."""
+    base = tmp_path / "pool"
+    make_project(base / "one")
+    shutil.copytree(base / "one", base / "two")
+    shutil.copytree(base / "one", base / "pack" / "three")
+    write(base / "pack" / "note.txt", blob(77, 500))
+    pipeline.all(str(base), hash_all=True)
+    rep = collections(pipeline)
+    assert [(rel(r.path, base), rel(r.also_in, base), r.lacks) for r in rep.rows] == [
+        ("pack/three", "one", 0),
+        ("two", "one", 0),
+    ]
+    (n,) = rep.almost
+    assert (rel(n.path, base), rel(n.inside, base), n.strays) == ("pack", "one", 1)

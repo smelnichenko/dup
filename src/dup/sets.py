@@ -166,7 +166,9 @@ def _relations(
 
 def _choose(classes: _Classes, members, supersets, alloc: dict[bytes, int], floor: int) -> _Choice:
     """Biggest first, give each folder that can go to a folder that holds all of it. A folder
-    smaller than `floor` only goes to a folder it is equal to."""
+    smaller than `floor` only goes to a folder it is equal to. A bigger folder that holds one
+    of its copies, and isn't kept for anything else, comes after the copies themselves: it
+    would only keep that copy from going."""
     choice = _Choice()
     folders = [p for c, paths in members.items() if len(paths) > 1 or supersets[c] for p in paths]
     for t in sorted(folders, key=lambda p: (-alloc.get(p, 0), len(p), p)):
@@ -174,6 +176,7 @@ def _choose(classes: _Classes, members, supersets, alloc: dict[bytes, int], floo
             continue
         own = classes.find(t)
         small = alloc.get(t, 0) < floor
+        copies = [m for m in members[own] if m != t]
         best = None
         for c in (own,) if small else (own, *sorted(supersets[own])):
             for m in members[c]:
@@ -184,6 +187,7 @@ def _choose(classes: _Classes, members, supersets, alloc: dict[bytes, int], floo
                 if small and not equal:
                     continue
                 rank = (
+                    not equal and k not in choice.kept and any(k in _above(m) for m in copies),
                     k not in choice.kept,
                     equal != (k in choice.kept),
                     alloc.get(k, 0) if not equal else 0,
