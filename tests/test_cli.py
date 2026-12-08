@@ -127,3 +127,29 @@ def test_a_plain_kill_stops_dup_like_ctrl_c(tmp_path):
     proc.send_signal(signal.SIGTERM)
     _, err = proc.communicate(timeout=20)
     assert proc.returncode == 130 and "interrupted" in err
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HAS_COMMAND = os.path.exists(os.path.join(ROOT, "dup.sh")) and (
+    os.path.exists(os.path.join(ROOT, ".venv", "bin", "dup")) or shutil.which("dup")
+)
+
+
+@pytest.mark.skipif(not HAS_COMMAND, reason="dup isn't installed as a command here")
+def test_the_whole_pass_script_scans_and_reports(tmp_path):
+    base = tmp_path / "pool"
+    make_project(base / "photos")
+    shutil.copytree(base / "photos", base / "backup" / "photos-2021")
+    script = os.path.join(ROOT, "dup.sh")
+    env = {**os.environ, "MIN_SIZE": "0"}
+    first = subprocess.run(
+        ["sh", script, str(base)], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+    assert first.returncode == 0, first.stderr
+    assert "Identical folders" in first.stdout and "photos-2021" in first.stdout
+    assert (tmp_path / "dup.duckdb").exists()
+
+    shutil.copytree(base / "photos", base / "third")
+    again = subprocess.run(["sh", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert again.returncode == 0, again.stderr
+    assert "third" in again.stdout and "2 folders" in again.stdout

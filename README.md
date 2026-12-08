@@ -70,6 +70,14 @@ dup status                       # what is in the index, and what is left to do
 dup forget /mnt/old-disk         # drop a folder from the index
 ```
 
+From a checkout, `./dup.sh` runs the whole pass in one go: scan, hash, signatures, then the text report for folders of at least 1 GiB.
+
+```bash
+./dup.sh /data /mnt/old-disk     # scan these folders, then report
+./dup.sh                         # rescan every folder already in the index, then report
+MIN_SIZE=100M ./dup.sh           # another limit for the report
+```
+
 - **The index** is one file, `./dup.duckdb` by default; choose another with `--db`. It must not be inside a scanned folder.
 - **Folders you can't read** are recorded as errors and never matched. Run `scan` and `hash` with `sudo` to include them; the index is handed back to your user afterwards.
 - **Excluded names are remembered.** `--exclude` patterns are saved with the folder, so later scans of it skip the same names; give new ones to replace them, or `--no-exclude` to drop them. An excluded folder is never opened.
