@@ -40,6 +40,13 @@ def fmt_duration(seconds: float) -> str:
     return f"{hours}h{minutes:02d}m"
 
 
+def json_default(value):
+    """`default` for json.dump: paths, stored as bytes, are written as text."""
+    if isinstance(value, bytes):
+        return show_path(value)
+    raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+
 def show_path(path: bytes) -> str:
     """Bytes path to printable text; undecodable bytes appear as \\xNN."""
     return path.decode("utf-8", "backslashreplace")

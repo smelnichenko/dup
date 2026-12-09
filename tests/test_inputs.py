@@ -60,22 +60,6 @@ def finish(conn, disks, force=False):
     return report.build(conn, min_size=0)
 
 
-def interrupt_after(monkeypatch, folders: int):
-    """Make the next scan stop after listing this many folders; returns the undo."""
-    monkeypatch.setattr(scan, "CHECKPOINT_EVERY", 0.0)
-    original = scan._Scanner.listed
-    calls = {"n": 0}
-
-    def listed(self, item, error):
-        calls["n"] += 1
-        if calls["n"] > folders:
-            raise KeyboardInterrupt
-        return original(self, item, error)
-
-    monkeypatch.setattr(scan._Scanner, "listed", listed)
-    return lambda: monkeypatch.setattr(scan._Scanner, "listed", original)
-
-
 def test_inputs_accumulate_and_a_rescan_leaves_the_others_alone(tmp_path):
     conn, disks, hdd1, hdd2 = setup_disks(tmp_path)
     scan_one(conn, hdd1, disks)
@@ -255,10 +239,10 @@ def test_our_files_stay_out_of_every_input(tmp_path):
     scan.check_output(conn, other / "index.duckdb")
 
 
-def test_an_interrupted_scan_resumes_only_with_its_disk_in_place(tmp_path, monkeypatch):
+def test_an_interrupted_scan_resumes_only_with_its_disk_in_place(tmp_path, interrupt_after):
     conn, disks, hdd1, hdd2 = setup_disks(tmp_path)
     scan_one(conn, hdd2, disks)
-    undo = interrupt_after(monkeypatch, 2)
+    undo = interrupt_after(2)
     with pytest.raises(KeyboardInterrupt):
         scan_one(conn, hdd1, disks)
     undo()
@@ -273,13 +257,13 @@ def test_an_interrupted_scan_resumes_only_with_its_disk_in_place(tmp_path, monke
     assert stats.resumed and stats.files > 0
 
 
-def test_a_resumed_scan_numbers_its_disks_anew(tmp_path, monkeypatch):
+def test_a_resumed_scan_numbers_its_disks_anew(tmp_path, interrupt_after):
     """After an interruption the device and inode numbers may mean something else, so nothing
     listed before is matched with anything listed after. Hardlinks are still one file: files
     get their disk in pass 2, where the links of one file are examined side by side."""
     conn, disks, hdd1, _ = setup_disks(tmp_path)
     os.link(hdd1 / "photos" / "readme.txt", hdd1 / "photos" / "src" / "lib" / "readme.link")
-    undo = interrupt_after(monkeypatch, 2)
+    undo = interrupt_after(2)
     with pytest.raises(KeyboardInterrupt):
         scan_one(conn, hdd1, disks)
     undo()

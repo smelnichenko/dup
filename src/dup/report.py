@@ -21,7 +21,7 @@ from tabulate import tabulate
 from dup import sets, store
 from dup.sets import Almost, Collection
 from dup.store import get_meta
-from dup.util import fmt_bytes, show_path
+from dup.util import fmt_bytes, json_default, show_path
 
 
 @dataclass
@@ -307,24 +307,14 @@ def write_text(report: Report, out=None) -> None:
 def write_json(report: Report, out=None) -> None:
     out = out or sys.stdout
     data = asdict(report)
-    for inp in data["inputs"]:
-        inp["path"] = show_path(inp["path"])
     for rank, g in enumerate(data["groups"], 1):
         g["rank"] = rank
         g["copies"] = len(g["paths"])
-        g["paths"] = [show_path(p) for p in g["paths"]]
-        g["covered"] = [show_path(p) for p in g["covered"]]
-    for c in data["collections"]:
-        c["path"] = show_path(c["path"])
-        for m in c["equals"] + c["subsets"]:
-            m["path"] = show_path(m["path"])
     for r in data["rows"]:
-        r["path"], r["also_in"] = show_path(r["path"]), show_path(r["also_in"])
         r["identical"] = not r["lacks"]
     for n in data["almost"]:
-        n["path"], n["inside"] = show_path(n["path"]), show_path(n["inside"])
-        n["names"] = [{"path": show_path(path), "size": size} for path, size in n["names"]]
-    json.dump(data, out, indent=2)
+        n["names"] = [{"path": path, "size": size} for path, size in n["names"]]
+    json.dump(data, out, indent=2, default=json_default)
     out.write("\n")
 
 

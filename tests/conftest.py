@@ -78,3 +78,24 @@ def group_paths(report: dict, base: Path) -> list[list[str]]:
     for g in report["groups"]:
         out.append(sorted(os.path.relpath(p, base) for p in g["paths"]))
     return out
+
+
+@pytest.fixture
+def interrupt_after(monkeypatch):
+    """Make scans checkpoint at every chance and raise Ctrl-C after `n` listed folders."""
+
+    def arm(n):
+        monkeypatch.setattr(scan, "CHECKPOINT_EVERY", 0.0)
+        original = scan._Scanner.listed
+        calls = {"n": 0}
+
+        def listed(self, item, error):
+            calls["n"] += 1
+            if calls["n"] > n:
+                raise KeyboardInterrupt
+            return original(self, item, error)
+
+        monkeypatch.setattr(scan._Scanner, "listed", listed)
+        return lambda: monkeypatch.setattr(scan._Scanner, "listed", original)
+
+    return arm

@@ -20,11 +20,8 @@ def tree(base):
 
 
 def paths(db, base):
-    conn = store.connect(db)
-    try:
+    with store.connect(db) as conn:
         rows = conn.execute("SELECT path FROM entries WHERE kind = 'f'").fetchall()
-    finally:
-        conn.close()
     return sorted(os.path.relpath(os.fsdecode(p), base) for (p,) in rows)
 
 
@@ -72,32 +69,20 @@ def test_patterns_are_saved_with_the_input(tmp_path, pipeline, capsys):
     assert "excluding" not in capsys.readouterr().out
 
 
-def test_an_interrupted_scan_keeps_its_patterns(tmp_path, monkeypatch):
+def test_an_interrupted_scan_keeps_its_patterns(tmp_path, interrupt_after):
     base = tree(tmp_path / "pool")
     db = tmp_path / "index.duckdb"
-    monkeypatch.setattr(scan, "CHECKPOINT_EVERY", 0.0)
-    original = scan._Scanner.listed
-    calls = []
-
-    def listed(self, item, error):
-        calls.append(item)
-        if len(calls) > 2:
-            raise KeyboardInterrupt
-        return original(self, item, error)
 
     def run(excludes, **kw):
-        conn = store.connect(db, create=True)
-        try:
+        with store.connect(db, create=True) as conn:
             inp = inputs.plain(base, Disks())
             inp = inputs.Input(inp.path, inp.mounted, excludes)
             return scan.scan(conn, [inp], progress=0, cores=1, **kw)
-        finally:
-            conn.close()
 
-    monkeypatch.setattr(scan._Scanner, "listed", listed)
+    disarm = interrupt_after(2)
     with pytest.raises(KeyboardInterrupt):
         run((b"cache",))
-    monkeypatch.setattr(scan._Scanner, "listed", original)
+    disarm()
 
     with pytest.raises(DupError, match="started with other exclude patterns"):
         run((b"*.tmp",))

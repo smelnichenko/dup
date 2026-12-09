@@ -35,7 +35,7 @@ from dataclasses import asdict, dataclass
 
 from dup import DupError, store
 from dup.inputs import within
-from dup.util import Ticker, fmt_bytes, show_path
+from dup.util import Ticker, fmt_bytes, json_default, show_path
 
 logger = logging.getLogger(__name__)
 
@@ -305,12 +305,8 @@ def write_text(rep: DiffReport, out=None) -> None:
 def write_json(rep: DiffReport, out=None) -> None:
     out = out or sys.stdout
     data = asdict(rep)
-    data["a"] = [show_path(p) for p in rep.a]
-    data["b"] = [show_path(p) for p in rep.b] if rep.b else None
-    data["undecided_examples"] = [[show_path(p), e] for p, e in rep.undecided_examples]
-    for row in data["top"] + data["items"]:
-        row["path"] = show_path(row["path"])
-    json.dump(data, out, indent=2)
+    data["b"] = data["b"] or None
+    json.dump(data, out, indent=2, default=json_default)
     out.write("\n")
 
 

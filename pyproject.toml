@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dup"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Find duplicate and partly duplicate folders across disks (report only)"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -23,6 +23,9 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 dup = ["report.html", "migrations/*", "migrations/versions/*.py"]
+
+[tool.setuptools.dynamic]
+version = {attr = "dup.__version__"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

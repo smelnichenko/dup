@@ -37,27 +37,6 @@ def counts(conn):
     }
 
 
-@pytest.fixture
-def interrupt_after(monkeypatch):
-    """Make scans checkpoint at every chance and raise Ctrl-C after `n` listed folders."""
-
-    def arm(n):
-        monkeypatch.setattr(scan, "CHECKPOINT_EVERY", 0.0)
-        original = scan._Scanner.listed
-        calls = {"n": 0}
-
-        def listed(self, item, error):
-            calls["n"] += 1
-            if calls["n"] > n:
-                raise KeyboardInterrupt
-            return original(self, item, error)
-
-        monkeypatch.setattr(scan._Scanner, "listed", listed)
-        return lambda: monkeypatch.setattr(scan._Scanner, "listed", original)
-
-    return arm
-
-
 def run_scan(path, tree, **kw):
     conn = store.connect(path, create=True)
     try:

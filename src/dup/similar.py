@@ -31,7 +31,7 @@ from dataclasses import asdict, dataclass
 
 from dup import store
 from dup.report import InputInfo, load_inputs
-from dup.util import Ticker, fmt_bytes, show_path
+from dup.util import Ticker, fmt_bytes, json_default, show_path
 
 logger = logging.getLogger(__name__)
 
@@ -348,12 +348,7 @@ def write_text(rep: SimilarReport, out=None) -> None:
 
 def write_json(rep: SimilarReport, out=None) -> None:
     out = out or sys.stdout
-    data = asdict(rep)
-    for inp in data["inputs"]:
-        inp["path"] = show_path(inp["path"])
-    for p in data["pairs"]:
-        p["a"], p["b"] = show_path(p["a"]), show_path(p["b"])
-    json.dump(data, out, indent=2)
+    json.dump(asdict(rep), out, indent=2, default=json_default)
     out.write("\n")
 
 

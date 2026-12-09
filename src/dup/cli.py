@@ -112,8 +112,7 @@ def cmd_scan(args) -> None:
     patterns = _patterns(args)
     new = [replace(i, excludes=patterns) for i in inputs.resolve(args.folders, disks)]
     scan.check_output(None, args.db, "database", new)
-    conn = _connect(args, create=bool(args.folders))
-    try:
+    with _connect(args, create=bool(args.folders)) as conn:
         scan.check_output(conn, args.db, "database", new)
         if args.all:
             new += _rescan_all(conn, {i.path for i in new}, disks)
@@ -130,8 +129,6 @@ def cmd_scan(args) -> None:
             accept_missing=args.accept_missing,
             checkpoint=args.checkpoint,
         )
-    finally:
-        conn.close()
     for s in results:
         logger.info(
             f"scanned {show_path(s.path)}{' (resumed)' if s.resumed else ''}: {s.dirs:,} dirs,"
@@ -143,18 +140,14 @@ def cmd_scan(args) -> None:
 
 
 def cmd_forget(args) -> None:
-    conn = _connect(args)
-    try:
+    with _connect(args) as conn:
         removed = scan.forget(conn, args.targets)
-    finally:
-        conn.close()
     for path in removed:
         logger.info(f"forgot {show_path(path)} (nothing on the disk was touched)")
 
 
 def cmd_hash(args) -> None:
-    conn = _connect(args)
-    try:
+    with _connect(args) as conn:
         stats = hashing.hash_files(
             conn,
             cores=args.cores,
@@ -162,8 +155,6 @@ def cmd_hash(args) -> None:
             all_files=args.all,
             everything=args.everything,
         )
-    finally:
-        conn.close()
     done = (
         f"{stats.partial_files:,} partial, {stats.full_files:,} full"
         if args.all
@@ -179,25 +170,19 @@ def cmd_hash(args) -> None:
 
 
 def cmd_dirsig(args) -> None:
-    conn = _connect(args)
-    try:
+    with _connect(args) as conn:
         n = dirsig.compute(
             conn, with_names=args.with_names, force=args.force, progress=args.progress
         )
-    finally:
-        conn.close()
     logger.info(f"signed {n:,} directories")
 
 
 def cmd_report(args) -> None:
     target = args.output or ("dup-report.html" if args.format == "html" else None)
-    conn = _connect(args)
-    try:
+    with _connect(args) as conn:
         if target:
             scan.check_output(conn, target, "report file")
         rep = report.build(conn, min_size=args.min_size, limit=args.limit, progress=args.progress)
-    finally:
-        conn.close()
     if args.format == "html":
         text = report.render_html(rep)
     else:
@@ -229,8 +214,7 @@ def _share(text: str) -> float:
 
 
 def cmd_similar(args) -> None:
-    conn = _connect(args)
-    try:
+    with _connect(args) as conn:
         rep = similar.build(
             conn,
             min_size=args.min_size,
@@ -238,15 +222,12 @@ def cmd_similar(args) -> None:
             limit=args.limit,
             progress=args.progress,
         )
-    finally:
-        conn.close()
     writers = {"text": similar.write_text, "json": similar.write_json, "csv": similar.write_csv}
     writers[args.format](rep)
 
 
 def cmd_diff(args) -> None:
-    conn = _connect(args)
-    try:
+    with _connect(args) as conn:
         rep = diff.build(
             conn,
             args.folders,
@@ -259,14 +240,11 @@ def cmd_diff(args) -> None:
             show=args.show,
             by_size=getattr(args, "by_size", False),
         )
-    finally:
-        conn.close()
     {"text": diff.write_text, "json": diff.write_json, "csv": diff.write_csv}[args.format](rep)
 
 
 def cmd_status(args) -> None:
-    conn = _connect(args)
-    try:
+    with _connect(args) as conn:
         get = lambda key: store.get_meta(conn, key)  # noqa: E731
         print(f"database: {args.db}")
         rows = store.list_inputs(conn)
@@ -338,8 +316,6 @@ def cmd_status(args) -> None:
             print(f"dirsig:   up to date ({names})")
         else:
             print(f"dirsig:   needs a run ({stale})")
-    finally:
-        conn.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -604,10 +580,6 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _stop(signum, frame) -> None:
-    raise KeyboardInterrupt
-
-
 def run() -> None:
     """The `dup` command: main(), then os._exit. A normal interpreter exit waits for worker
     processes, and one stuck in a filesystem call in the kernel can't be ended by any signal,
@@ -617,7 +589,7 @@ def run() -> None:
     logging.getLogger("dup").setLevel(logging.INFO)
     for name in ("SIGTERM", "SIGHUP"):
         if hasattr(signal, name):
-            signal.signal(getattr(signal, name), _stop)
+            signal.signal(getattr(signal, name), signal.default_int_handler)
     try:
         code = main()
     except SystemExit as e:  # argparse: --help, bad arguments
