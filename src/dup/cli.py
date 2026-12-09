@@ -3,12 +3,12 @@
 import argparse
 import contextlib
 import io
+import logging
 import multiprocessing
 import os
 import shutil
 import signal
 import sys
-import traceback
 from dataclasses import replace
 
 import duckdb
@@ -26,7 +26,9 @@ from dup import (
     store,
 )
 from dup.inputs import Disks
-from dup.util import fmt_bytes, log, parse_size, show_path
+from dup.util import fmt_bytes, parse_size, show_path
+
+logger = logging.getLogger(__name__)
 
 
 def _connect(args, create: bool = False):
@@ -61,7 +63,7 @@ def _rescan_all(conn, given: set[bytes], disks: Disks) -> list[inputs.Input]:
             continue
         real = inputs.moved(path)
         if real is not None:
-            log(
+            logger.warning(
                 f"skipping {show_path(path)}: it is now a link to {show_path(real)}. If the"
                 f" files were moved there, run `dup forget {show_path(path)}` and scan the"
                 " folder they are in now"
@@ -70,10 +72,10 @@ def _rescan_all(conn, given: set[bytes], disks: Disks) -> list[inputs.Input]:
         try:
             inp = inputs.plain(path, disks)
         except DupError as e:
-            log(f"skipping {show_path(path)}: {e}")
+            logger.warning(f"skipping {show_path(path)}: {e}")
             continue
         if scan.changed_filesystem(conn, inp):
-            log(
+            logger.warning(
                 f"skipping {show_path(path)}: its disk isn't where it was when scanned (unmounted?)"
             )
             continue
@@ -116,7 +118,7 @@ def cmd_scan(args) -> None:
         if args.all:
             new += _rescan_all(conn, {i.path for i in new}, disks)
         if not new:
-            log("nothing to scan: the index has no input whose disk is connected")
+            logger.warning("nothing to scan: the index has no input whose disk is connected")
             return
         results = scan.scan(
             conn,
@@ -131,13 +133,13 @@ def cmd_scan(args) -> None:
     finally:
         conn.close()
     for s in results:
-        log(
+        logger.info(
             f"scanned {show_path(s.path)}{' (resumed)' if s.resumed else ''}: {s.dirs:,} dirs,"
             f" {s.files:,} files ({fmt_bytes(s.bytes)}), {s.symlinks:,} symlinks,"
             f" {s.other:,} other, {s.errors:,} errors"
         )
         if s.files == 0:
-            log(f"warning: no files under {show_path(s.path)}. Is the disk mounted?")
+            logger.warning(f"no files under {show_path(s.path)}. Is the disk mounted?")
 
 
 def cmd_forget(args) -> None:
@@ -147,7 +149,7 @@ def cmd_forget(args) -> None:
     finally:
         conn.close()
     for path in removed:
-        log(f"forgot {show_path(path)} (nothing on the disk was touched)")
+        logger.info(f"forgot {show_path(path)} (nothing on the disk was touched)")
 
 
 def cmd_hash(args) -> None:
@@ -167,10 +169,10 @@ def cmd_hash(args) -> None:
         if args.all
         else f"{stats.full_files:,} files"
     )
-    log(f"hashed {done}, read {fmt_bytes(stats.bytes_read)}, {stats.errors:,} errors")
+    logger.info(f"hashed {done}, read {fmt_bytes(stats.bytes_read)}, {stats.errors:,} errors")
     if stats.offline:
         where = ", ".join(show_path(p) for p in stats.offline_inputs)
-        log(
+        logger.warning(
             f"{stats.offline:,} files need a hash but every copy is on a disk that isn't"
             f" connected ({where}). Connect it and run `dup hash` again."
         )
@@ -184,7 +186,7 @@ def cmd_dirsig(args) -> None:
         )
     finally:
         conn.close()
-    log(f"signed {n:,} directories")
+    logger.info(f"signed {n:,} directories")
 
 
 def cmd_report(args) -> None:
@@ -210,7 +212,7 @@ def cmd_report(args) -> None:
     with open(target, "w", encoding="utf-8", newline="") as f:
         f.write(text)
     store.fix_owner(target, suffixes=("",))
-    log(
+    logger.info(
         f"wrote {target}: {rep.total_rows:,} folders to delete,"
         f" {fmt_bytes(rep.total_freed)} could be freed"
     )
@@ -580,11 +582,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args.func(args)
     except DupError as e:
-        print(f"dup: error: {e}", file=sys.stderr)
+        logger.error(str(e))
         return 2
     except (KeyboardInterrupt, duckdb.InterruptException, RuntimeError) as e:
-        # DuckDB turns Ctrl-C during a query into its own exception (in 2.x a RuntimeError
-        # "Query interrupted"); any other RuntimeError is a real error.
         if isinstance(e, RuntimeError) and "interrupted" not in str(e).lower():
             raise
         if args.command == "scan":
@@ -596,7 +596,7 @@ def main(argv: list[str] | None = None) -> int:
             message = "interrupted; hashes computed so far are saved, rerun to resume"
         else:
             message = "interrupted; nothing was changed"
-        print(f"dup: {message}", file=sys.stderr)
+        logger.warning(message)
         return 130
     finally:
         if getattr(args, "opened", False):
@@ -613,6 +613,8 @@ def run() -> None:
     processes, and one stuck in a filesystem call in the kernel can't be ended by any signal,
     so every exit path leaves this way. Each command closes the index before returning."""
     os.environ.setdefault("PYTHONSAFEPATH", "1")
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    logging.getLogger("dup").setLevel(logging.INFO)
     for name in ("SIGTERM", "SIGHUP"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), _stop)
@@ -621,10 +623,10 @@ def run() -> None:
     except SystemExit as e:  # argparse: --help, bad arguments
         code = e.code if isinstance(e.code, int) else 0 if e.code is None else 2
     except KeyboardInterrupt:
-        print("dup: interrupted", file=sys.stderr)
+        logger.warning("interrupted")
         code = 130
     except BaseException:
-        traceback.print_exc()
+        logger.exception("unexpected error")
         code = 1
     with contextlib.suppress(Exception):
         sys.stdout.flush()

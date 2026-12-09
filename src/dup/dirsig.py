@@ -9,8 +9,12 @@ unreadable makes its directory unique.
 The work runs inside DuckDB (store.sign_dirs), one depth level at a time from the deepest.
 """
 
+import logging
+
 from dup import DupError, store
-from dup.util import Ticker, log
+from dup.util import Ticker
+
+logger = logging.getLogger(__name__)
 
 
 def compute(conn, *, with_names: bool = False, force: bool = False,
@@ -29,6 +33,6 @@ def compute(conn, *, with_names: bool = False, force: bool = False,
 
     def on_level(depth: int, max_depth: int) -> None:
         if ticker.due():
-            log(f"dirsig: depth {depth} of {max_depth}")
+            logger.info(f"dirsig: depth {depth} of {max_depth}")
 
     return store.sign_dirs(conn, with_names, on_level)

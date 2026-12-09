@@ -26,6 +26,7 @@ intact until then.
 import contextlib
 import datetime
 import heapq
+import logging
 import multiprocessing
 import os
 import stat
@@ -37,7 +38,10 @@ from dataclasses import dataclass, replace
 from dup import DupError, store, workers
 from dup.inputs import Disks, Input, check_overlap, within
 from dup.store import DEFAULT_CORES, transaction
-from dup.util import Ticker, fmt_duration, log, show_path
+from dup.util import Ticker, fmt_duration, show_path
+
+logger = logging.getLogger(__name__)
+
 
 BATCH = 100_000  # rows per insert into DuckDB
 DIRS_PER_TASK = 32  # folders per listing task, so ~20 million folders don't mean 20M trips
@@ -304,10 +308,10 @@ class _Scanner:
                 if self.ticker.due():
                     elapsed = self.ticker.elapsed()
                     rate = self.listed_names / elapsed if elapsed else 0
-                    log(
+                    logger.info(
                         f"scan {show_path(self.inp.path)}: listing, {self.stats.dirs:,} folders,"
                         f" {self.listed_names:,} names, {len(self.queue):,} folders queued,"
-                        f" {rate:,.0f} names/s, {elapsed:.0f}s"
+                        f" {rate:,.0f} names/s"
                     )
         self.flush()
 
@@ -343,7 +347,7 @@ class _Scanner:
         left, total = store.prepare_stat_todo(self.conn, self.scan_id)
         done_before = total - left
         if left:
-            log(f"scan {show_path(self.inp.path)}: examining {left:,} files in inode order")
+            logger.info(f"scan {show_path(self.inp.path)}: examining {left:,} files in inode order")
         pending: set[Future] = set()
         last_checkpoint = time.monotonic()
         done = 0
@@ -371,7 +375,7 @@ class _Scanner:
                             elapsed = ticker.elapsed()
                             rate = done / elapsed if elapsed else 0
                             eta = (left - done) / rate if rate else 0
-                            log(
+                            logger.info(
                                 f"scan {show_path(self.inp.path)}: examining,"
                                 f" {done_before + done:,}/{total:,} files, {rate:,.0f}/s,"
                                 f" ETA {fmt_duration(eta)}"
@@ -452,7 +456,7 @@ def scan_input(
             scan_id, checkpoint_at, phase = pending
             rows = store.load_stack(conn, scan_id) if phase == "list" else []
             what = f"{len(rows):,} folders left to list" if phase == "list" else "examining files"
-            log(
+            logger.info(
                 f"resuming the scan of {show_path(inp.path)} from its checkpoint of"
                 f" {checkpoint_at} ({what})"
             )

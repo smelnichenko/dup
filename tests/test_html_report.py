@@ -30,16 +30,19 @@ def test_the_page_is_static_and_escapes_names(tmp_path, pipeline):
     assert "Identical to" not in html
 
 
-def test_the_command_writes_a_file_and_refuses_one_inside_an_input(tmp_path, pipeline, capsys):
+def test_the_command_writes_a_file_and_refuses_one_inside_an_input(
+    tmp_path, pipeline, capsys, caplog
+):
     base = tmp_path / "pool"
     make_project(base / "a")
     shutil.copytree(base / "a", base / "b")
     pipeline.all(str(base))
     out = tmp_path / "page.html"
     assert pipeline.run("report", "--format", "html", "-o", str(out), "--min-size", "0") == 0
-    assert "Duplicate folders" in out.read_text() and "wrote" in capsys.readouterr().err
+    assert "Duplicate folders" in out.read_text() and "wrote" in caplog.text
+    caplog.clear()
     assert pipeline.run("report", "--format", "html", "-o", str(base / "page.html")) == 2
-    assert "somewhere that isn't scanned" in capsys.readouterr().err
+    assert "somewhere that isn't scanned" in caplog.text
 
     listing = tmp_path / "groups.csv"  # -o works for the other formats too
     assert pipeline.run("report", "--format", "csv", "-o", str(listing), "--min-size", "0") == 0

@@ -109,10 +109,10 @@ def test_an_interrupted_scan_keeps_its_patterns(tmp_path, monkeypatch):
     assert "keep/notes.tmp" not in paths(db, base) and "cache/y" in paths(db, base)
 
 
-def test_patterns_that_cannot_match_a_name_are_refused(tmp_path, pipeline, capsys):
+def test_patterns_that_cannot_match_a_name_are_refused(tmp_path, pipeline, capsys, caplog):
     base = tree(tmp_path / "pool")
     assert pipeline.run("scan", str(base), "--exclude", "keep/cache", "--progress", "0") == 2
-    assert "can't be empty or contain '/'" in capsys.readouterr().err
+    assert "can't be empty or contain '/'" in caplog.text
     assert pipeline.run("scan", str(base), "--progress", "0") == 0
     assert pipeline.run("scan", "--all", "--exclude", "cache", "--progress", "0") == 2
-    assert "apply to the folders named" in capsys.readouterr().err
+    assert "apply to the folders named" in caplog.text

@@ -71,14 +71,17 @@ def test_status_walks_through_the_stages(tmp_path, pipeline, capsys):
     assert "hashing:  complete" in out and "up to date (names ignored)" in out
 
 
-def test_errors_are_one_line_messages(tmp_path, pipeline, capsys):
+def test_errors_are_one_line_messages(tmp_path, pipeline, capsys, caplog):
     assert pipeline.run("report") == 2
-    assert "run `dup scan` first" in capsys.readouterr().err
+    assert "run `dup scan` first" in caplog.text
+    caplog.clear()
     assert pipeline.run("scan", str(tmp_path)) == 2  # the db would be inside the tree
-    assert "somewhere that isn't scanned" in capsys.readouterr().err
+    assert "somewhere that isn't scanned" in caplog.text
 
 
-def test_ctrl_c_inside_a_database_query_is_reported_as_an_interrupt(tmp_path, monkeypatch, capsys):
+def test_ctrl_c_inside_a_database_query_is_reported_as_an_interrupt(
+    tmp_path, monkeypatch, capsys, caplog
+):
     from dup import cli
 
     def interrupted(conn, *args, **kwargs):
@@ -88,23 +91,23 @@ def test_ctrl_c_inside_a_database_query_is_reported_as_an_interrupt(tmp_path, mo
     tree.mkdir()
     monkeypatch.setattr(cli.scan, "scan", interrupted)
     assert cli.main(["scan", str(tree), "--db", str(tmp_path / "i.duckdb")]) == 130
-    assert "scan interrupted" in capsys.readouterr().err
+    assert "scan interrupted" in caplog.text
 
 
-def test_scan_all_without_an_index_creates_nothing(tmp_path, capsys):
+def test_scan_all_without_an_index_creates_nothing(tmp_path, capsys, caplog):
     db = tmp_path / "nowhere.duckdb"
     assert main(["scan", "--all", "--db", str(db)]) == 2
-    assert "no index at" in capsys.readouterr().err and not db.exists()
+    assert "no index at" in caplog.text and not db.exists()
 
 
-def test_scan_all_with_nothing_connected_says_so(tmp_path, pipeline, capsys):
+def test_scan_all_with_nothing_connected_says_so(tmp_path, pipeline, capsys, caplog):
     tree = tmp_path / "tree"
     write(tree / "a", b"x" * 10)
     assert pipeline.run("scan", str(tree), "--progress", "0") == 0
     shutil.rmtree(tree)
-    capsys.readouterr()
+    caplog.clear()
     assert pipeline.run("scan", "--all", "--progress", "0") == 0
-    assert "nothing to scan" in capsys.readouterr().err
+    assert "nothing to scan" in caplog.text
 
 
 def test_zero_cores_is_refused(tmp_path, capsys):

@@ -20,6 +20,7 @@ Only connected inputs are read. A file whose every copy is on a disk that isn't 
 skipped and counted; it waits for a later run.
 """
 
+import logging
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import dataclass, field
@@ -28,7 +29,10 @@ from dup import DupError, store, workers
 from dup.inputs import Disks
 from dup.scan import online_inputs, worker_pool
 from dup.store import DEFAULT_CORES, transaction
-from dup.util import Ticker, fmt_bytes, fmt_duration, log
+from dup.util import Ticker, fmt_bytes, fmt_duration
+
+logger = logging.getLogger(__name__)
+
 
 PAGE = 20_000
 COMMIT_EVERY = 5.0
@@ -59,7 +63,7 @@ def _run_phase(conn, pool, phase: str, online: set[int], cores: int, progress: f
     if total_files == 0:
         store.drop_hash_todo(conn)
         return
-    log(f"hash {phase}: {total_files:,} files, {fmt_bytes(total_bytes)} to read")
+    logger.info(f"hash {phase}: {total_files:,} files, {fmt_bytes(total_bytes)} to read")
 
     done_files = done_bytes = 0
     results: list[list] = [[] for _ in store.RESULT_COLUMNS]
@@ -106,7 +110,7 @@ def _run_phase(conn, pool, phase: str, online: set[int], cores: int, progress: f
             elapsed = ticker.elapsed()
             rate = done_bytes / elapsed if elapsed else 0
             eta = (total_bytes - done_bytes) / rate if rate else 0
-            log(
+            logger.info(
                 f"hash {phase}: {done_files:,}/{total_files:,} files, "
                 f"{fmt_bytes(done_bytes)}/{fmt_bytes(total_bytes)}, "
                 f"{fmt_bytes(rate)}/s, ETA {fmt_duration(eta)}"
@@ -161,10 +165,10 @@ def hash_files(conn, *, cores: int = DEFAULT_CORES, progress: float = 15.0,
     if not all_files and not everything:
         ticker = Ticker(progress)
         if store.ensure_hash_scope(
-            conn, lambda d, m: ticker.due() and log(f"hash scope: sizes, depth {d} of {m}")
+            conn, lambda d, m: ticker.due() and logger.info(f"hash scope: sizes, depth {d} of {m}")
         ):
             sc = store.scope_summary(conn)
-            log(
+            logger.info(
                 f"hash scope: {sc.in_scope:,} files ({fmt_bytes(sc.in_scope_bytes)}) are in"
                 f" folders that could be duplicates, out of {sc.shared:,}"
                 f" ({fmt_bytes(sc.shared_bytes)}) with a shared size; only those are hashed"
@@ -174,7 +178,7 @@ def hash_files(conn, *, cores: int = DEFAULT_CORES, progress: float = 15.0,
     with transaction(conn):
         again = store.retry_failed(conn, sorted(online))
     if again:
-        log(f"hash: {again:,} files that couldn't be read before get another try")
+        logger.info(f"hash: {again:,} files that couldn't be read before get another try")
     stats.offline_inputs = [
         path for input_id, path, _ in store.input_mounts(conn) if input_id not in online
     ]

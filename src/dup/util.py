@@ -1,6 +1,5 @@
-"""Small formatting and logging helpers shared by the stages."""
+"""Small formatting and progress helpers shared by the stages."""
 
-import sys
 import time
 
 _UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40, "P": 1 << 50}
@@ -44,10 +43,6 @@ def fmt_duration(seconds: float) -> str:
 def show_path(path: bytes) -> str:
     """Bytes path to printable text; undecodable bytes appear as \\xNN."""
     return path.decode("utf-8", "backslashreplace")
-
-
-def log(message: str) -> None:
-    print(message, file=sys.stderr, flush=True)
 
 
 class Ticker:

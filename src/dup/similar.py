@@ -23,6 +23,7 @@ exactly. With K = 256 an estimate is typically within a few percentage points.
 
 import csv
 import json
+import logging
 import math
 import sys
 from collections import defaultdict
@@ -30,7 +31,10 @@ from dataclasses import asdict, dataclass
 
 from dup import store
 from dup.report import InputInfo, load_inputs
-from dup.util import Ticker, fmt_bytes, log, show_path
+from dup.util import Ticker, fmt_bytes, show_path
+
+logger = logging.getLogger(__name__)
+
 
 K = 256
 SPECIFIC_TOLERANCE = 0.01  # a sub-folder holding this much less of A still counts as "as much"
@@ -69,7 +73,7 @@ def _samples(conn, k: int, max_depth: int,
     for depth in range(max_depth, -1, -1):
         store.sample_level(conn, depth, k + 1)
         if ticker.due():
-            log(f"sampling folders: depth {depth} of {max_depth}")
+            logger.info(f"sampling folders: depth {depth} of {max_depth}")
     samples: dict[int, list[tuple[float, str, int]]] = defaultdict(list)
     for d, key, rank, size in store.collect_samples(conn):
         samples[d].append((rank, key, size))

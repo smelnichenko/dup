@@ -301,7 +301,7 @@ def test_a_resumed_scan_numbers_its_disks_anew(tmp_path, monkeypatch):
     assert n_inodes == n_files - 1  # the hardlink is one file
 
 
-def test_an_input_replaced_by_a_link_is_not_scanned_twice(tmp_path, capsys):
+def test_an_input_replaced_by_a_link_is_not_scanned_twice(tmp_path, caplog):
     """The files moved to another disk and a link was left behind. Following it would add the
     same files as a second input and report them as two copies, with the link as the keeper."""
     data, big = tmp_path / "data", tmp_path / "bigdisk"
@@ -315,7 +315,7 @@ def test_an_input_replaced_by_a_link_is_not_scanned_twice(tmp_path, capsys):
 
     assert scan.online_inputs(conn, disks) == set()  # no longer where it was scanned
     assert cli._rescan_all(conn, set(), disks) == []
-    assert "is now a link to" in capsys.readouterr().err
+    assert "is now a link to" in caplog.text
     with pytest.raises(DupError, match="is now a link to"):
         scan_one(conn, big / "photos", disks)
 

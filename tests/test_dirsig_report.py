@@ -123,16 +123,16 @@ def test_min_size_hides_small_groups(tmp_path, pipeline, capsys):
     assert pipeline.report(capsys, "--min-size", "10M")["groups"] == []
 
 
-def test_dirsig_refuses_to_run_before_hashing(tmp_path, pipeline, capsys):
+def test_dirsig_refuses_to_run_before_hashing(tmp_path, pipeline, capsys, caplog):
     base = tmp_path / "pool"
     make_project(base / "a")
     shutil.copytree(base / "a", base / "b")
     assert pipeline.run("scan", str(base), "--progress", "0") == 0
     assert pipeline.run("dirsig") == 2
-    assert "hashing isn't finished" in capsys.readouterr().err
+    assert "hashing isn't finished" in caplog.text
 
 
-def test_hashing_more_files_outdates_the_signatures(tmp_path, pipeline, capsys):
+def test_hashing_more_files_outdates_the_signatures(tmp_path, pipeline, capsys, caplog):
     """Signatures are made from hashes: a later hash run that saves results makes them stale,
     and the reports say so instead of answering from the old ones."""
     base = tmp_path / "pool"
@@ -148,9 +148,9 @@ def test_hashing_more_files_outdates_the_signatures(tmp_path, pipeline, capsys):
     assert pipeline.run("report", "--min-size", "0") == 0
 
     assert pipeline.run("hash", "--all", "--progress", "0") == 0  # reads a.bin and b.bin
-    capsys.readouterr()
+    caplog.clear()
     assert pipeline.run("report", "--min-size", "0") == 2
-    assert "files were hashed since the last one" in capsys.readouterr().err
+    assert "files were hashed since the last one" in caplog.text
     assert pipeline.run("status") == 0
     assert "dirsig:   needs a run (files were hashed since the last one)" in capsys.readouterr().out
 

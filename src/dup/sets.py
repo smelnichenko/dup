@@ -13,12 +13,14 @@ A folder that a few files keep from being a subset is "almost" one: everything i
 files can go. It is chosen under the same rule, after the others.
 """
 
+import logging
 import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 
 from dup import store
-from dup.util import log
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -279,7 +281,7 @@ def build(
             if not batch:
                 break
             if progress:
-                log(f"report: counting the files of {len(batch):,} pairs of folders")
+                logger.info(f"report: counting the files of {len(batch):,} pairs of folders")
             count(batch)
             pending.difference_update(batch)
         listed = [(t, choice.keeper[t]) for t in choice.targets() if t in stats]

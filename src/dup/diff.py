@@ -27,6 +27,7 @@ is in exactly one listed item, so the items add up to the total.
 
 import csv
 import json
+import logging
 import os
 import sys
 from collections.abc import Sequence
@@ -34,7 +35,10 @@ from dataclasses import asdict, dataclass
 
 from dup import DupError, store
 from dup.inputs import within
-from dup.util import Ticker, fmt_bytes, log, show_path
+from dup.util import Ticker, fmt_bytes, show_path
+
+logger = logging.getLogger(__name__)
+
 
 UNDECIDED_SHOWN = 10
 
@@ -140,7 +144,7 @@ def build(
             conn,
             a,
             b,
-            lambda d, m: ticker.due() and log(f"diff: totals, level {m - d} of {m}"),
+            lambda d, m: ticker.due() and logger.info(f"diff: totals, level {m - d} of {m}"),
             by_size,
         )
         (files, size, missing, missing_bytes, there, there_bytes, once,
